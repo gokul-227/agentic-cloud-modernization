@@ -54,6 +54,8 @@ async def test_review_end_to_end(client, make_user):
     assert dup.status_code in (409, 202)
     assert rv["status"] == "completed", rv
     assert rv["coverage"]["ai"]["used"] is False  # no provider configured in tests: reported, not faked
+    mapping = rv["profile"]["cloud_mapping"]  # deterministic, rendered even without AI
+    assert mapping["source"] == "deterministic" and all({"aws", "azure", "gcp"} <= set(r) for r in mapping["rows"])
     assert "features" in rv["coverage"]["not_analysed"]
     assert rv["scores"]["features"] is None and rv["scores"]["security"] < 100
     assert rv["finding_counts"]["critical"] >= 1

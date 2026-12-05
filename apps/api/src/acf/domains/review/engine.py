@@ -19,7 +19,7 @@ from acf.api.deps import _bind
 from acf.config import Settings, get_settings
 from acf.db import sessionmaker
 from acf.domains.integrations import cloud as cloud_connector
-from acf.domains.review import ai
+from acf.domains.review import ai, cloud_map
 from acf.domains.review.analyzers import dependencies, infra, inventory, quality, requirements, security
 from acf.domains.review.analyzers.base import RawFinding, Snapshot, load_zip
 from acf.domains.review.gateway import NoModelAvailable, providers
@@ -161,11 +161,15 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
             log.exception("cloud scan failed for review %s", review_id)
             coverage["cloud"] = {"checked": False, "reason": f"cloud scan error ({type(exc).__name__})"}
 
+    mapping: list[dict[str, object]] = []
+    if snap is not None or reqs:
+        mapping = cloud_map.service_mapping(profile, snap)
+        profile["cloud_mapping"] = {"source": "deterministic", "rows": mapping}
     extra: dict[str, object] = {}
     if providers(settings) and (snap is not None or reqs):
         await _set(org_id, review_id, stage="AI architecture, product and cost review")
         try:
-            ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud)
+            ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud, mapping)
             found += ai_findings
             analysed |= (
                 {"requirements", "architecture", "cloud", "features", "performance", "cost"}
@@ -173,6 +177,8 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
                 else {"requirements", "architecture", "cloud", "features", "cost"}
             )
             coverage["ai"] = {"used": True, "model": model}
+            if extra.get("partial"):
+                coverage["ai"] = {**coverage["ai"], "partial": True, "partial_reason": extra.pop("partial")}
         except NoModelAvailable as exc:
             coverage["ai"] = {"used": False, "reason": f"model providers failed: {exc}"}
     else:

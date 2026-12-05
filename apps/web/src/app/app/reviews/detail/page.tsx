@@ -5,6 +5,7 @@ import clsx from "clsx";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Suspense, useMemo, useState } from "react";
+import { CloudOptions } from "@/components/review/CloudOptions";
 import { statusTone } from "@/components/review/ProductReview";
 import { Badge, Button, Card, Empty, ErrorNotice, Input, Loading, PageHeader, Select, fmtDate } from "@/components/ui";
 import {
@@ -22,6 +23,7 @@ import {
   type Tracker,
   type TrackerTarget,
 } from "@/lib/api";
+import { cloudView } from "@/lib/cloudOptions";
 import { pullRequestOf, visibleAreas } from "@/lib/github";
 
 const SEV_TONE = { critical: "red", high: "red", medium: "amber", low: "slate", info: "brand" } as const;
@@ -250,6 +252,7 @@ function Report() {
                 <div><dt>Dependencies checked</dt><dd className="font-semibold">{r.coverage.dependencies?.checked ? r.coverage.dependencies.pinned_dependencies : "no"}</dd></div>
                 <div><dt>AI analysis</dt><dd className="font-semibold">{r.coverage.ai?.used ? r.coverage.ai.model : "not used"}</dd></div>
               </dl>
+              {r.coverage.ai?.partial && <p className="mt-2 text-xs text-amber-600">AI analysis partial: {r.coverage.ai.partial_reason}</p>}
               {!r.coverage.ai?.used && r.coverage.ai?.reason && <p className="mt-2 text-xs text-amber-600">AI analysis unavailable: {r.coverage.ai.reason}</p>}
               {r.coverage.dependencies?.error && <p className="mt-1 text-xs text-amber-600">{r.coverage.dependencies.error}</p>}
             </Card>
@@ -274,25 +277,7 @@ function Report() {
             </div>
           </Card>
 
-          {ai?.target_architecture && (
-            <Card title={`Recommended architecture — ${ai.target_architecture.cloud}`}>
-              <p className="mb-3 text-sm">{ai.target_architecture.overview}</p>
-              <div className="grid gap-3 md:grid-cols-2">
-                {ai.target_architecture.components?.map((c) => (
-                  <div key={c.name} className="rounded-md border border-slate-200 p-3 text-sm dark:border-slate-800">
-                    <div className="font-medium">{c.name} <span className="text-brand-600">· {c.service}</span></div>
-                    <div className="text-slate-600 dark:text-slate-400">{c.why}</div>
-                  </div>
-                ))}
-              </div>
-              {!!ai.target_architecture.migration_steps?.length && (
-                <ol className="mt-4 list-decimal space-y-1 pl-5 text-sm">
-                  {ai.target_architecture.migration_steps.map((s, i) => <li key={i}>{s}</li>)}
-                </ol>
-              )}
-              <p className="mt-3 text-xs text-slate-500">AI-generated proposal. Validate with your architects before acting on it.</p>
-            </Card>
-          )}
+          <CloudOptions view={cloudView(prof, r.target_cloud)} aiReason={r.coverage.ai?.used ? r.coverage.ai.partial_reason : r.coverage.ai?.reason} />
 
           {!!ai?.requirements_refined?.length && (
             <Card title="Refined requirements">
