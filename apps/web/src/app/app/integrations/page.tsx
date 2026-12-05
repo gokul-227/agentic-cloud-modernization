@@ -56,6 +56,12 @@ export default function IntegrationsHub() {
       window.location.href = d.url;
     },
   });
+  const connectSlack = useMutation({
+    mutationFn: () => api<{ url: string }>("/api/v1/integrations/slack/install"),
+    onSuccess: (d) => {
+      window.location.href = d.url;
+    },
+  });
   const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
   const disconnect = useMutation({
     mutationFn: (id: string) => api(`/api/v1/integrations/${id}`, { method: "DELETE" }),
@@ -71,7 +77,7 @@ export default function IntegrationsHub() {
       <div className="space-y-6">
         {params?.get("connected") && <p className="rounded-md bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">Connected {params.get("connected")}.</p>}
         {params?.get("error") && <p className="rounded-md bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">Connection failed: {params.get("error")?.replaceAll("_", " ")}.</p>}
-        <ErrorNotice error={connectGithub.error} />
+        <ErrorNotice error={connectGithub.error ?? connectSlack.error} />
         <Card title="Connected">
           {installed.isLoading ? <Loading /> : !installed.data?.length ? (
             <p className="text-sm text-slate-500">
@@ -116,6 +122,9 @@ export default function IntegrationsHub() {
                       {!!c.actions.length && <p className="text-xs text-slate-500">Can: {c.actions.join(", ")}</p>}
                       {c.key === "github" && c.status === "available" && (
                         <Button className="mt-3" loading={connectGithub.isPending} onClick={() => connectGithub.mutate()}>Connect GitHub</Button>
+                      )}
+                      {c.key === "slack" && c.status === "available" && (
+                        <Button className="mt-3" loading={connectSlack.isPending} onClick={() => connectSlack.mutate()}>Connect Slack</Button>
                       )}
                       {c.key === "upload" || c.key === "public_git" ? (
                         <Link className="mt-3 inline-block text-sm text-brand-600 hover:underline" href="/app/projects/">Add on a project →</Link>

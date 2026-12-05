@@ -51,6 +51,14 @@ class Settings(BaseSettings):
     github_api_url: str = "https://api.github.com"
     state_secret: SecretStr = SecretStr("dev-only-state-secret-change-me-32-bytes")
 
+    # Slack app (registered once by the platform owner; see docs/integrations/slack.md)
+    slack_client_id: str | None = None
+    slack_client_secret: SecretStr | None = None
+    slack_signing_secret: SecretStr | None = None
+    slack_api_url: str = "https://slack.com/api"
+    # Fernet key for credentials stored in the database (interim; production: secrets manager).
+    encryption_key: SecretStr | None = None
+
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
     rate_limit_per_minute: int = 600
     log_level: str = "INFO"

@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from acf.api.routers import access, github, integrations, mcp, organizations, reviews, workspaces
+from acf.api.routers import access, github, integrations, mcp, organizations, reviews, slack, workspaces
 from acf.config import get_settings
 from acf.db import dispose_engine, sessionmaker
 from acf.errors import install_error_handlers
@@ -93,6 +93,7 @@ def create_app() -> FastAPI:
         reviews.router,
         integrations.router,
         github.router,
+        slack.router,
         mcp.router,
     ):
         app.include_router(r)

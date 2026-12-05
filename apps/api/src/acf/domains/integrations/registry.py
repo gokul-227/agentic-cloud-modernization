@@ -71,10 +71,12 @@ CATALOGUE: tuple[Connector, ...] = (
         "Slack",
         "chat",
         "app_install",
-        "Talk to the bot in channels and DMs; review summaries and approval cards.",
+        "Talk to the bot in channels and DMs: list projects, start a review, check status; "
+        "review summaries posted to a project channel.",
         ("mentions", "messages to the bot"),
-        ("post message", "approval cards"),
-        "planned",
+        ("post message",),
+        "needs_platform_setup",
+        ("ACF_SLACK_CLIENT_ID", "ACF_SLACK_CLIENT_SECRET", "ACF_SLACK_SIGNING_SECRET", "ACF_ENCRYPTION_KEY"),
     ),
     Connector(
         "jira",
