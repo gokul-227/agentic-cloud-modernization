@@ -17,7 +17,7 @@ export const NAV: NavGroup[] = [
   {
     label: "Intelligence",
     items: [
-      { label: "Integrations hub", phase: 2 },
+      { label: "Integrations hub", href: "/app/integrations/" },
       { label: "Repository explorer", phase: 3 },
       { label: "Repository intelligence", phase: 3 },
       { label: "Architecture explorer", phase: 4 },

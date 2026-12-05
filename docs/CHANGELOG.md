@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-05 — Phase 2B
+- Integrations hub (connector catalogue with honest status), integrations table with RLS, MCP server at /mcp (6 tools, API-key auth, same RBAC/RLS as REST).
+
 ## 2026-12-05 — Phase 2A
 - Product Review engine: requirements/zip/public-Git sources, 9-area analyzers, OSV dependency check, AI architecture/feature review via model gateway, review report UI. See docs/phase-reports/PHASE-2A.md.
 

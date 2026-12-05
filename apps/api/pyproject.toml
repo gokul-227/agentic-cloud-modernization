@@ -57,3 +57,4 @@ dev = [
 "src/acf/api/common.py" = ["UP046"]
 "src/acf/domains/review/analyzers/*" = ["E501"]  # rule tables
 "src/acf/domains/review/ai.py" = ["E501"]  # prompt text
+"src/acf/api/routers/mcp.py" = ["E501"]  # tool descriptions

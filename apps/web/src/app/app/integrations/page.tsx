@@ -1,0 +1,121 @@
+"use client";
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Bot, Cloud, Code2, Copy, MessageSquare, Ticket, Activity } from "lucide-react";
+import Link from "next/link";
+import { useState } from "react";
+import { Badge, Button, Card, ErrorNotice, Loading, PageHeader, Table, Td, fmtDate } from "@/components/ui";
+import { API_URL, api, type Connector, type Integration } from "@/lib/api";
+
+const CATEGORIES: { key: Connector["category"]; label: string; icon: typeof Bot }[] = [
+  { key: "code", label: "Code", icon: Code2 },
+  { key: "agent", label: "AI agents & IDEs", icon: Bot },
+  { key: "chat", label: "Chat", icon: MessageSquare },
+  { key: "tickets", label: "Tickets", icon: Ticket },
+  { key: "cloud", label: "Cloud accounts", icon: Cloud },
+  { key: "observability", label: "Observability", icon: Activity },
+];
+const STATUS = {
+  available: { label: "Available", tone: "green" },
+  needs_platform_setup: { label: "Awaiting app registration", tone: "amber" },
+  planned: { label: "Planned", tone: "slate" },
+} as const;
+
+function McpSetup() {
+  const [copied, setCopied] = useState(false);
+  const snippet = JSON.stringify(
+    { mcpServers: { "agentic-cloud-factory": { type: "http", url: `${API_URL}/mcp`, headers: { Authorization: "Bearer <your API key>" } } } },
+    null,
+    2,
+  );
+  return (
+    <Card title="Connect your AI agent (MCP)">
+      <p className="mb-3 text-sm text-slate-600 dark:text-slate-400">
+        Claude, Cursor, VS Code and other MCP clients can list projects, start reviews and work through findings. Create an{" "}
+        <Link className="text-brand-600 hover:underline" href="/app/api-keys/">API key</Link> (its role limits what the agent can do), then add:
+      </p>
+      <pre className="overflow-x-auto rounded-md bg-slate-900 p-3 text-xs text-slate-100">{snippet}</pre>
+      <Button
+        variant="secondary"
+        className="mt-3"
+        onClick={() => navigator.clipboard.writeText(snippet).then(() => setCopied(true))}
+      >
+        <Copy className="size-4" /> {copied ? "Copied" : "Copy configuration"}
+      </Button>
+    </Card>
+  );
+}
+
+export default function IntegrationsHub() {
+  const qc = useQueryClient();
+  const catalogue = useQuery({ queryKey: ["catalogue"], queryFn: () => api<Connector[]>("/api/v1/integrations/catalogue") });
+  const installed = useQuery({ queryKey: ["integrations"], queryFn: () => api<Integration[]>("/api/v1/integrations") });
+  const disconnect = useMutation({
+    mutationFn: (id: string) => api(`/api/v1/integrations/${id}`, { method: "DELETE" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["integrations"] }),
+  });
+
+  return (
+    <>
+      <PageHeader
+        title="Integrations hub"
+        description="Connect where your product lives. Every connection is read-only by default; anything that changes your systems needs an approval."
+      />
+      <div className="space-y-6">
+        <Card title="Connected">
+          {installed.isLoading ? <Loading /> : !installed.data?.length ? (
+            <p className="text-sm text-slate-500">
+              Nothing connected yet. Uploads and public repositories need no connection: add them on a project.
+            </p>
+          ) : (
+            <Table head={["Connector", "Account", "Status", "Connected", ""]}>
+              {installed.data.map((i) => (
+                <tr key={i.id}>
+                  <Td>{i.provider}</Td>
+                  <Td>{i.display_name}</Td>
+                  <Td><Badge tone={i.status === "active" ? "green" : "amber"}>{i.status}</Badge></Td>
+                  <Td className="text-slate-500">{fmtDate(i.created_at)}</Td>
+                  <Td className="text-right"><Button variant="ghost" onClick={() => disconnect.mutate(i.id)}>Disconnect</Button></Td>
+                </tr>
+              ))}
+            </Table>
+          )}
+          <ErrorNotice error={installed.error ?? disconnect.error} />
+        </Card>
+
+        <McpSetup />
+
+        {catalogue.isLoading ? <Loading /> : (
+          CATEGORIES.map(({ key, label, icon: Icon }) => {
+            const items = catalogue.data?.filter((c) => c.category === key) ?? [];
+            if (!items.length) return null;
+            return (
+              <section key={key}>
+                <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-slate-500">
+                  <Icon className="size-4" /> {label}
+                </h2>
+                <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {items.map((c) => (
+                    <div key={c.key} className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                      <div className="mb-2 flex items-center justify-between">
+                        <span className="font-medium">{c.name}</span>
+                        <Badge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</Badge>
+                      </div>
+                      <p className="text-sm text-slate-600 dark:text-slate-400">{c.description}</p>
+                      {!!c.reads.length && <p className="mt-2 text-xs text-slate-500">Reads: {c.reads.join(", ")}</p>}
+                      {!!c.actions.length && <p className="text-xs text-slate-500">Can: {c.actions.join(", ")}</p>}
+                      {c.key === "upload" || c.key === "public_git" ? (
+                        <Link className="mt-3 inline-block text-sm text-brand-600 hover:underline" href="/app/projects/">Add on a project →</Link>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            );
+          })
+        )}
+        <ErrorNotice error={catalogue.error} />
+      </div>
+    </>
+  );
+}

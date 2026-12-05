@@ -80,7 +80,9 @@ async def complete_json(settings: Settings, system: str, user: str, *, max_token
                 )
                 if r.status_code >= 400:
                     err = r.json().get("error", {}) if "json" in r.headers.get("content-type", "") else {}
-                    msg = err.get("code") or err.get("type") or r.text[:120] if isinstance(err, dict) else str(err)[:120]
+                    msg = (
+                        err.get("code") or err.get("type") or r.text[:120] if isinstance(err, dict) else str(err)[:120]
+                    )
                     raise ValueError(f"HTTP {r.status_code} {msg}")
                 content = r.json()["choices"][0]["message"]["content"]
                 return _extract_json(content), f"{p.name}:{p.model}"

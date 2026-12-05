@@ -196,3 +196,25 @@ export async function uploadArchive(projectId: string, file: File): Promise<Sour
   if (!res.ok) throw new ApiError(res.status, data.code ?? `http_${res.status}`, data.title ?? res.statusText, data.detail, data);
   return data as Source;
 }
+
+// ---- Integrations
+export type Connector = {
+  key: string;
+  name: string;
+  category: "code" | "chat" | "tickets" | "cloud" | "observability" | "agent";
+  setup: string;
+  description: string;
+  reads: string[];
+  actions: string[];
+  status: "available" | "needs_platform_setup" | "planned";
+};
+export type Integration = {
+  id: string;
+  provider: string;
+  external_id: string;
+  display_name: string;
+  status: string;
+  config: Record<string, unknown>;
+  created_at: string;
+  last_event_at: string | null;
+};
