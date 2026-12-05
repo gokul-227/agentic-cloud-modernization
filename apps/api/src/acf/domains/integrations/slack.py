@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 import time
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
+import jwt
 
 from acf.config import Settings
 
@@ -106,3 +108,38 @@ def verify_signature(
 def escape(text: str) -> str:
     """Escape untrusted text for Slack mrkdwn (prevents injected mentions and links)."""
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+LINK_AUDIENCE = "slack-link"
+LINK_TTL = 900  # seconds
+
+
+def sign_link_token(settings: Settings, org_id: str, integration_id: str, slack_user_id: str) -> str:
+    """One-time token that lets a Slack user link their Slack account to a platform account.
+    Audience-bound (cannot be replayed as an install state), 15 minutes, single use via `nonce`."""
+    return jwt.encode(
+        {
+            "org": org_id,
+            "iid": integration_id,
+            "suid": slack_user_id,
+            "nonce": secrets.token_urlsafe(24),
+            "exp": int(time.time()) + LINK_TTL,
+            "aud": LINK_AUDIENCE,
+        },
+        settings.state_secret.get_secret_value(),
+        algorithm="HS256",
+    )
+
+
+def read_link_token(settings: Settings, token: str) -> dict[str, Any]:
+    return jwt.decode(
+        token,
+        settings.state_secret.get_secret_value(),
+        algorithms=["HS256"],
+        audience=LINK_AUDIENCE,
+        options={"require": ["exp", "aud", "org", "iid", "suid", "nonce"]},
+    )
+
+
+def link_url(settings: Settings, token: str) -> str:
+    return f"{settings.public_base_url.rstrip('/')}/app/link-slack/?" + urlencode({"token": token})

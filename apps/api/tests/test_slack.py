@@ -30,7 +30,9 @@ class FakeSlack:
         if req.url.path == "/api/oauth.v2.access":
             form = parse_qs(req.content.decode())
             assert form["client_secret"] == ["cs-test"]
-            team = TEAMS.get(form["code"][0])
+            code = form["code"][0]
+            # "code-T…" connects a workspace with that team id (lets each test use its own workspace)
+            team = TEAMS.get(code) or ((code[5:], code[5:]) if code.startswith("code-T") else None)
             if not team:
                 return httpx.Response(200, json={"ok": False, "error": "invalid_code"})
             return httpx.Response(
@@ -76,6 +78,17 @@ async def connect(client, u, code="code-a"):
     assert set(q["scope"][0].split(",")) == {"app_mentions:read", "chat:write", "commands", "im:history", "im:write"}
     r = await client.get(f"/api/v1/integrations/slack/callback?code={code}&state={q['state'][0]}")
     return r.headers["location"]
+
+
+async def link_user(client, u, slack_app, slack_user="U1", team="T0AAAAAAA"):
+    """Ask the bot for something while unlinked, take the one-time link from the DM and confirm it."""
+    await say(client, "projects", team=team, etype="message", channel_type="im", user=slack_user)
+    dm = slack_app.posted[-1]
+    assert dm["channel"] == slack_user and "/app/link-slack/?token=" in dm["text"]
+    token = parse_qs(urlparse(dm["text"].split("<", 1)[1].split("|", 1)[0]).query)["token"][0]
+    r = await client.post("/api/v1/integrations/slack/link", headers=u.h(), json={"token": token})
+    assert r.status_code == 200, r.text
+    return token
 
 
 async def say(client, text, team="T0AAAAAAA", etype="app_mention", **extra):
@@ -153,6 +166,7 @@ async def test_install_commands_and_notification(client, make_user, owner_db, sl
     await say(client, "<@UBOT> help")
     assert "Commands:" in slack_app.posted[-1]["text"] and slack_app.posted[-1]["thread_ts"] == "1.1"
     assert slack_app.posted[-1]["auth"] == "Bearer xoxb-T0AAAAAAA"
+    await link_user(client, u, slack_app)
     await say(client, "projects", etype="message", channel_type="im")
     assert "`main/shop`" in slack_app.posted[-1]["text"] and "thread_ts" not in slack_app.posted[-1]
     await say(client, "<@UBOT> status shop")
@@ -203,7 +217,8 @@ async def test_install_commands_and_notification(client, make_user, owner_db, sl
     await say(client, "<@UBOT> status shop")
     assert "review score" in slack_app.posted[-1]["text"]
     audit = (await client.get("/api/v1/audit-events", headers=u.h())).json()["items"]
-    assert any(e["action"] == "review.started" and e["actor_type"] == "system" for e in audit)
+    assert any(e["action"] == "review.started" and e["actor_type"] == "user" for e in audit)  # the linked user
+    assert any(e["action"] == "slack.user_linked" for e in audit)
 
     gone = json.dumps({"type": "event_callback", "team_id": "T0AAAAAAA", "event": {"type": "app_uninstalled"}}).encode()
     await client.post("/webhooks/slack/events", content=gone, headers=signed(gone))
@@ -232,6 +247,7 @@ async def test_forged_state_and_tenant_isolation(client, make_user, slack_app):
     assert hijack.status_code == 404
 
     await client.patch(f"/api/v1/projects/{pid_b}", headers=b.h(), json={"name": "Beta Secret"})
+    await link_user(client, a, slack_app, team="T0CCCCCCC")
     await say(client, "projects", team="T0CCCCCCC", etype="message", channel_type="im")
     assert slack_app.posted[-1]["auth"] == "Bearer xoxb-T0CCCCCCC"
     assert "Beta Secret" not in slack_app.posted[-1]["text"] and "Shop" in slack_app.posted[-1]["text"]

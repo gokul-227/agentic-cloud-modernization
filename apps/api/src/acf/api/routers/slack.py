@@ -16,13 +16,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
-from acf.api.deps import OrgDep, SessionDep, SettingsDep, _bind
+from acf.api.deps import OrgContext, OrgDep, SessionDep, SettingsDep, _bind
 from acf.api.routers.reviews import _project
 from acf.domains.audit.service import Actor, record
 from acf.domains.integrations import github as gh
 from acf.domains.integrations import secrets, slack_bot
 from acf.domains.integrations import slack as sl
-from acf.domains.integrations.models import Integration
+from acf.domains.integrations.models import Integration, SlackLinkNonce, SlackUserLink
 from acf.errors import NotFound, ProblemError
 from acf.rbac import P
 
@@ -218,3 +218,138 @@ async def unlink_channel(project_id: uuid.UUID, ctx: OrgDep) -> None:
         resource_id=p.id,
         ip_address=ctx.ip,
     )
+
+
+class SlackUserLinkIn(BaseModel):
+    token: str = Field(min_length=10, max_length=2000)
+
+
+class SlackUserLinkOut(BaseModel):
+    id: uuid.UUID
+    integration_id: uuid.UUID
+    slack_user_id: str
+    user_id: uuid.UUID
+    workspace: str | None = None
+    created_at: datetime
+
+
+def _link_out(link: SlackUserLink, names: dict[uuid.UUID, str]) -> SlackUserLinkOut:
+    return SlackUserLinkOut(
+        id=link.id,
+        integration_id=link.integration_id,
+        slack_user_id=link.slack_user_id,
+        user_id=link.user_id,
+        workspace=names.get(link.integration_id),
+        created_at=link.created_at,
+    )
+
+
+async def _workspace_names(ctx: OrgContext) -> dict[uuid.UUID, str]:
+    rows = (
+        await ctx.session.execute(
+            select(Integration.id, Integration.display_name).where(Integration.provider == "slack")
+        )
+    ).all()
+    return {i: n for i, n in rows}
+
+
+def _invalid_link() -> ProblemError:
+    return ProblemError(
+        400, "invalid_link_token", "Invalid link", "The link is invalid or has expired. Ask the bot for a new one."
+    )
+
+
+@router.post("/api/v1/integrations/slack/link", response_model=SlackUserLinkOut)
+async def link_slack_user(body: SlackUserLinkIn, ctx: OrgDep, settings: SettingsDep) -> SlackUserLinkOut:
+    """Link the Slack user named in a bot-issued, one-time token to the calling user. The caller
+    must be a member of the token's organization (sent as X-Organization-Id)."""
+    if ctx.identity.kind != "user" or ctx.identity.user_id is None:
+        raise ProblemError(403, "user_required", "Only a signed-in user can link a Slack account")
+    try:
+        t = sl.read_link_token(settings, body.token)
+        org, integration_id = uuid.UUID(str(t["org"])), uuid.UUID(str(t["iid"]))
+        slack_user, nonce = str(t["suid"]), str(t["nonce"])
+    except (jwt.PyJWTError, ValueError) as exc:
+        raise _invalid_link() from exc
+    if org != ctx.org_id:  # a token for another organization (that the caller may not belong to)
+        raise _invalid_link()
+    if not slack_bot.SLACK_USER.match(slack_user) or len(nonce) > 64:
+        raise _invalid_link()
+    i = (await ctx.session.execute(select(Integration).where(Integration.id == integration_id))).scalar_one_or_none()
+    if i is None or i.provider != "slack" or i.status != "active":
+        raise _invalid_link()
+    try:
+        async with ctx.session.begin_nested():
+            ctx.session.add(SlackLinkNonce(nonce=nonce, organization_id=org))
+            await ctx.session.flush()
+    except IntegrityError as exc:
+        raise ProblemError(409, "link_token_used", "Link already used", "Ask the bot for a new link.") from exc
+    link = (
+        await ctx.session.execute(
+            select(SlackUserLink).where(
+                SlackUserLink.integration_id == integration_id, SlackUserLink.slack_user_id == slack_user
+            )
+        )
+    ).scalar_one_or_none()
+    previous = None
+    if link is None:
+        link = SlackUserLink(
+            organization_id=org, integration_id=integration_id, slack_user_id=slack_user, user_id=ctx.identity.user_id
+        )
+        ctx.session.add(link)
+    elif link.user_id != ctx.identity.user_id:  # the Slack user proved control again: re-point the link
+        previous, link.user_id = link.user_id, ctx.identity.user_id
+    await ctx.session.flush()
+    await ctx.session.refresh(link)
+    await record(
+        ctx.session,
+        org_id=ctx.org_id,
+        actor=ctx.actor,
+        action="slack.user_linked",
+        resource_type="integration",
+        resource_id=integration_id,
+        details={"slack_user_id": slack_user, **({"previous_user_id": str(previous)} if previous else {})},
+        ip_address=ctx.ip,
+    )
+    return _link_out(link, {i.id: i.display_name})
+
+
+@router.get("/api/v1/integrations/slack/link", response_model=list[SlackUserLinkOut])
+async def my_slack_links(ctx: OrgDep) -> list[SlackUserLinkOut]:
+    """The caller's own Slack links in this organization."""
+    rows = (
+        await ctx.session.execute(select(SlackUserLink).where(SlackUserLink.user_id == ctx.identity.user_id))
+    ).scalars()
+    names = await _workspace_names(ctx)
+    return [_link_out(r, names) for r in rows]
+
+
+@router.delete("/api/v1/integrations/slack/link", status_code=204)
+async def unlink_slack_user(ctx: OrgDep) -> None:
+    """Remove the caller's own Slack links in this organization."""
+    rows = list(
+        (
+            await ctx.session.execute(select(SlackUserLink).where(SlackUserLink.user_id == ctx.identity.user_id))
+        ).scalars()
+    )
+    for r in rows:
+        await ctx.session.delete(r)
+        await record(
+            ctx.session,
+            org_id=ctx.org_id,
+            actor=ctx.actor,
+            action="slack.user_unlinked",
+            resource_type="integration",
+            resource_id=r.integration_id,
+            details={"slack_user_id": r.slack_user_id},
+            ip_address=ctx.ip,
+        )
+
+
+@router.get("/api/v1/integrations/slack/links", response_model=list[SlackUserLinkOut])
+async def list_slack_links(ctx: OrgDep) -> list[SlackUserLinkOut]:
+    """All Slack links of the organization (admins)."""
+    ctx.require(P.INTEGRATION_READ)
+    rows = (await ctx.session.execute(select(SlackUserLink).order_by(SlackUserLink.created_at))).scalars()
+    names = await _workspace_names(ctx)
+    return [_link_out(r, names) for r in rows]

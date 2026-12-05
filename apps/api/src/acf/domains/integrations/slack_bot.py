@@ -1,66 +1,47 @@
 """The bot in Slack: plain-text commands from mentions and DMs, and review-completed summaries.
 
-Permissions: Slack users are not mapped to platform users yet, so every bot action runs as the
-system principal ``system:slack`` with the permissions of the built-in ``developer`` role at
-most (read projects/reviews, start a review). Nothing destructive is reachable from Slack.
+Permissions: every Slack user must link their Slack account to a platform account of the same
+organization (owner decision 2026-12-06). Unlinked users can only use `help` and `link`; any other
+command gets a one-time sign-in link by direct message instead of running. Linked users' commands
+run with that user's own permissions (membership role, custom roles and scoped role assignments),
+exactly as in the web app. A link is ignored once the user is no longer a member.
 All Slack and repository text is untrusted data: it is parsed as a fixed command grammar only
 and escaped before being echoed back."""
 
 from __future__ import annotations
 
 import logging
+import re
 import uuid
-from dataclasses import dataclass
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from acf.api.deps import OrgContext, _bind
-from acf.auth import Identity
+from acf.api.deps import OrgContext, _bind, member_context
 from acf.config import Settings, get_settings
 from acf.db import sessionmaker
-from acf.domains.audit.service import Actor
 from acf.domains.integrations import secrets
 from acf.domains.integrations import slack as sl
-from acf.domains.integrations.models import Integration
+from acf.domains.integrations.models import Integration, SlackUserLink
 from acf.domains.review import engine
 from acf.domains.review.models import Finding, Review
 from acf.domains.workspace.models import Project, Workspace
 from acf.errors import ProblemError
-from acf.rbac import BUILTIN_ROLES
+from acf.rbac import P
 
 log = logging.getLogger(__name__)
 PRINCIPAL = "system:slack"
-BOT_ROLE = "developer"  # ceiling for anything the bot does
+SLACK_USER = re.compile(r"^[UW][A-Z0-9]{1,30}$")
 SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 HELP = (
     "Commands:\n"
     "• `projects` — list projects\n"
     "• `review <project>` — start a review of all sources of a project\n"
     "• `status <project>` — latest review score and top findings\n"
+    "• `link` — link your Slack account to your account (needed for everything except `help`)\n"
     "• `help` — this message\n"
     "Use `<workspace>/<project>` when two workspaces have a project with the same slug."
 )
-
-
-@dataclass
-class SlackContext(OrgContext):
-    """An organization context for the bot: system principal, developer permissions at most."""
-
-    @property
-    def actor(self) -> Actor:
-        return Actor("system", "slack")
-
-
-def _ctx(session: AsyncSession, org_id: uuid.UUID) -> SlackContext:
-    return SlackContext(
-        session=session,
-        identity=Identity(kind="system"),
-        org_id=org_id,
-        role_key=BOT_ROLE,
-        permissions=BUILTIN_ROLES[BOT_ROLE].permissions,
-        ip=None,
-    )
 
 
 def parse(text: str) -> tuple[str, str]:
@@ -144,10 +125,9 @@ async def summary(settings: Settings, s: AsyncSession, project: Project, rv: Rev
     return "\n".join(lines)
 
 
-async def _start(s: AsyncSession, org_id: uuid.UUID, project: Project) -> str:
+async def _start(ctx: OrgContext, project: Project) -> str:
     from acf.api.routers import reviews  # reuse the REST behaviour and its checks
 
-    ctx = _ctx(s, org_id)
     try:
         rv = await reviews.start_review(project.id, reviews.ReviewIn(), ctx)
     except ProblemError as exc:
@@ -158,9 +138,28 @@ async def _start(s: AsyncSession, org_id: uuid.UUID, project: Project) -> str:
     )
 
 
-async def answer(settings: Settings, s: AsyncSession, org_id: uuid.UUID, text: str) -> str:
+async def _allowed(ctx: OrgContext, permission: str, project: Project | None = None) -> bool:
+    try:
+        if project is None:
+            ctx.require(permission)
+        else:
+            await ctx.require_scoped(permission, workspace_id=project.workspace_id, project_id=project.id)
+    except ProblemError:
+        return False
+    return True
+
+
+def _denied(permission: str) -> str:
+    return f"You do not have permission for that (`{permission}`). Ask an admin of your organization."
+
+
+async def answer(settings: Settings, ctx: OrgContext, text: str) -> str:
+    """Run one command as the linked user `ctx`."""
+    s = ctx.session
     cmd, arg = parse(text)
     if cmd == "projects":
+        if not await _allowed(ctx, P.PROJECT_READ):
+            return _denied(P.PROJECT_READ)
         return await _projects(s)
     if cmd in ("review", "status"):
         if not arg:
@@ -168,15 +167,36 @@ async def answer(settings: Settings, s: AsyncSession, org_id: uuid.UUID, text: s
         found = await _find_project(s, arg)
         if isinstance(found, str):
             return found
-        return await (_start(s, org_id, found) if cmd == "review" else _status(settings, s, found))
+        if cmd == "review":
+            if not await _allowed(ctx, P.REPO_ANALYZE, found):
+                return _denied(P.REPO_ANALYZE)
+            return await _start(ctx, found)
+        if not await _allowed(ctx, P.PROJECT_READ, found):
+            return _denied(P.PROJECT_READ)
+        return await _status(settings, s, found)
     if cmd == "help":
         return HELP
+    if cmd == "link":
+        return "Your Slack account is already linked. To link another account, unlink it in the web app first."
     return f"I don't know `{sl.escape(cmd[:40])}`.\n{HELP}"
+
+
+def _link_message(settings: Settings, org_id: uuid.UUID, integration_id: uuid.UUID, slack_user: str) -> str:
+    token = sl.sign_link_token(settings, str(org_id), str(integration_id), slack_user)
+    return (
+        "To use me, link your Slack account to your account (one-time link, valid for 15 minutes, "
+        f"works once): <{sl.link_url(settings, token)}|Link my Slack account>"
+    )
 
 
 async def handle_event(org_id: uuid.UUID, integration_id: uuid.UUID, event: dict[str, object]) -> None:
     """Run one command and reply. Called after the HTTP acknowledgement (Slack's 3-second limit)."""
     settings = get_settings()
+    slack_user = str(event.get("user") or "")
+    cmd, _ = parse(str(event.get("text") or ""))
+    is_dm = event.get("channel_type") == "im"
+    dm: str | None = None  # private message to the Slack user (link tokens never go to channels)
+    reply: str | None
     try:
         async with sessionmaker()() as s, s.begin():
             await _bind(s, org=org_id, user=None, principal=PRINCIPAL)
@@ -184,9 +204,40 @@ async def handle_event(org_id: uuid.UUID, integration_id: uuid.UUID, event: dict
             if i.status != "active":
                 return
             token = secrets.open_credential(settings, i.credential_ref)
-            reply = await answer(settings, s, org_id, str(event.get("text") or ""))
+            if cmd == "help":
+                reply = HELP
+            elif not SLACK_USER.match(slack_user):
+                return
+            else:
+                link = (
+                    await s.execute(
+                        select(SlackUserLink).where(
+                            SlackUserLink.integration_id == integration_id, SlackUserLink.slack_user_id == slack_user
+                        )
+                    )
+                ).scalar_one_or_none()
+                ctx = None
+                if link is not None:
+                    await _bind(s, org=org_id, user=link.user_id, principal=f"user:{link.user_id}")
+                    ctx = await member_context(s, org_id=org_id, user_id=link.user_id)
+                if ctx is None:
+                    note = (
+                        "Your linked account is no longer a member of this organization, so the link is ignored. "
+                        if link is not None
+                        else ""
+                    )
+                    dm = note + _link_message(settings, org_id, integration_id, slack_user)
+                    reply = None if is_dm else "Link your Slack account first: I sent you a direct message."
+                    if note and not is_dm:
+                        reply = "Your link is no longer valid: I sent you a direct message to re-link."
+                else:
+                    reply = await answer(settings, ctx, str(event.get("text") or ""))
         thread = event.get("thread_ts") or (event.get("ts") if event.get("type") == "app_mention" else None)
-        await sl.post_message(settings, token, str(event["channel"]), reply, str(thread) if thread else None)
+        if dm is not None:
+            # Posting to a user id opens the bot's DM with that user (needs im:write).
+            await sl.post_message(settings, token, slack_user, dm)
+        if reply is not None:
+            await sl.post_message(settings, token, str(event["channel"]), reply, str(thread) if thread else None)
     except Exception:
         log.exception("slack command failed for integration %s", integration_id)
 
