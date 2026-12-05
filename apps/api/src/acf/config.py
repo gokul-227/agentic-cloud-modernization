@@ -56,7 +56,12 @@ class Settings(BaseSettings):
     slack_client_secret: SecretStr | None = None
     slack_signing_secret: SecretStr | None = None
     slack_api_url: str = "https://slack.com/api"
-    # Fernet key for credentials stored in the database (interim; production: secrets manager).
+    # Ticket trackers (OAuth apps registered once by the platform owner; see docs/integrations/tickets.md)
+    jira_client_id: str | None = None
+    jira_client_secret: SecretStr | None = None
+    linear_client_id: str | None = None
+    linear_client_secret: SecretStr | None = None
+    # Fernet key (urlsafe base64, 32 bytes) used to encrypt OAuth tokens at rest.
     encryption_key: SecretStr | None = None
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])

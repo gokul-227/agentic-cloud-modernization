@@ -20,7 +20,7 @@ from acf.auth import Identity
 from acf.config import Settings, get_settings
 from acf.db import sessionmaker
 from acf.domains.audit.service import Actor
-from acf.domains.integrations import secrets
+from acf.domains.integrations import secrets_box
 from acf.domains.integrations import slack as sl
 from acf.domains.integrations.models import Integration
 from acf.domains.review import engine
@@ -183,7 +183,7 @@ async def handle_event(org_id: uuid.UUID, integration_id: uuid.UUID, event: dict
             i = (await s.execute(select(Integration).where(Integration.id == integration_id))).scalar_one()
             if i.status != "active":
                 return
-            token = secrets.open_credential(settings, i.credential_ref)
+            token = secrets_box.open_token(settings, i.credential_ref, "bot_token")
             reply = await answer(settings, s, org_id, str(event.get("text") or ""))
         thread = event.get("thread_ts") or (event.get("ts") if event.get("type") == "app_mention" else None)
         await sl.post_message(settings, token, str(event["channel"]), reply, str(thread) if thread else None)
@@ -208,7 +208,7 @@ async def notify_review_completed(org_id: uuid.UUID, review_id: uuid.UUID) -> No
         ).scalar_one_or_none()
         if i is None or i.provider != "slack" or i.status != "active":
             return
-        token = secrets.open_credential(settings, i.credential_ref)
+        token = secrets_box.open_token(settings, i.credential_ref, "bot_token")
         text = "Review finished. " + await summary(settings, s, project, rv)
     await sl.post_message(settings, token, str(link["channel"]), text)
 

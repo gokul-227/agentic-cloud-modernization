@@ -13,6 +13,7 @@ import httpx
 import jwt
 
 from acf.config import Settings
+from acf.domains.integrations import oauth_state
 
 # Tests inject an httpx.MockTransport here; production uses the network.
 transport: httpx.AsyncBaseTransport | None = None
@@ -109,17 +110,12 @@ def verify_signature(settings: Settings, body: bytes, signature: str | None) -> 
 
 
 def sign_state(settings: Settings, org_id: str, user_id: str, audience: str = "github-install") -> str:
-    """Signed, short-lived install state carrying org and user. `audience` separates providers so a
-    state minted for one connector cannot be replayed on another's callback."""
-    return jwt.encode(
-        {"org": org_id, "sub": user_id, "exp": int(time.time()) + 900, "aud": audience},
-        settings.state_secret.get_secret_value(),
-        algorithm="HS256",
-    )
+    """Thin wrapper over oauth_state; `audience` separates providers so states cannot be replayed."""
+    return oauth_state.sign_state(settings, org_id, user_id, audience)
 
 
 def read_state(settings: Settings, state: str, audience: str = "github-install") -> dict[str, Any]:
-    return jwt.decode(state, settings.state_secret.get_secret_value(), algorithms=["HS256"], audience=audience)
+    return oauth_state.read_state(settings, state, audience)
 
 
 def manifest(settings: Settings, name: str) -> dict[str, Any]:

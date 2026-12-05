@@ -13,7 +13,7 @@ from pydantic import SecretStr
 
 from acf.config import get_settings
 from acf.domains.integrations import github as gh
-from acf.domains.integrations import secrets
+from acf.domains.integrations import secrets_box
 from acf.domains.integrations import slack as sl
 from acf.domains.integrations.slack_bot import parse
 from tests.test_reviews_api import setup_project, wait_review
@@ -107,12 +107,15 @@ def test_signature_and_parsing():
 
 def test_sealed_credentials_roundtrip():
     s = get_settings().model_copy(update={"encryption_key": SecretStr(Fernet.generate_key().decode())})
-    ref = secrets.seal(s, "xoxb-secret")
+    ref = secrets_box.seal(s, {"bot_token": "xoxb-secret"})
     assert ref.startswith("enc:v1:") and "xoxb-secret" not in ref
-    assert secrets.open_credential(s, ref) == "xoxb-secret"
+    assert secrets_box.open_token(s, ref, "bot_token") == "xoxb-secret"
+    # Tokens sealed by the earlier Slack helper (bare string payload) still open.
+    legacy = secrets_box.PREFIX + Fernet(s.encryption_key.get_secret_value().encode()).encrypt(b"xoxb-old").decode()
+    assert secrets_box.open_token(s, legacy, "bot_token") == "xoxb-old"
     other = s.model_copy(update={"encryption_key": SecretStr(Fernet.generate_key().decode())})
-    with pytest.raises(secrets.CredentialError):
-        secrets.open_credential(other, ref)
+    with pytest.raises(secrets_box.SecretsBoxError):
+        secrets_box.open_token(other, ref, "bot_token")
 
 
 async def test_not_configured_is_explicit(client, make_user):

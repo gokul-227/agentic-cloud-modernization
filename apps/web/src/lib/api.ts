@@ -218,3 +218,27 @@ export type Integration = {
   created_at: string;
   last_event_at: string | null;
 };
+
+// ---- Ticket trackers (Jira / Linear)
+export const TRACKERS = ["jira", "linear"] as const;
+export type Tracker = (typeof TRACKERS)[number];
+export const isTracker = (p: string): p is Tracker => (TRACKERS as readonly string[]).includes(p);
+export type TrackerTarget = { id: string; key: string; name: string };
+export type FindingTicket = {
+  id: string;
+  finding_id: string;
+  integration_id: string;
+  provider: Tracker;
+  target: string;
+  external_key: string;
+  url: string;
+  created_at: string;
+  created: boolean;
+};
+
+/** Request body for POST /findings/{id}/ticket: Jira takes a project key, Linear a team id. */
+export function ticketRequest(provider: Tracker, integrationId: string, target: string) {
+  return provider === "jira"
+    ? { integration_id: integrationId, project_key: target }
+    : { integration_id: integrationId, team_id: target };
+}

@@ -20,7 +20,7 @@ from acf.api.deps import OrgDep, SessionDep, SettingsDep, _bind
 from acf.api.routers.reviews import _project
 from acf.domains.audit.service import Actor, record
 from acf.domains.integrations import github as gh
-from acf.domains.integrations import secrets, slack_bot
+from acf.domains.integrations import secrets_box, slack_bot
 from acf.domains.integrations import slack as sl
 from acf.domains.integrations.models import Integration
 from acf.errors import NotFound, ProblemError
@@ -82,7 +82,7 @@ async def install_callback(
     team_id, token = team.get("id"), d.get("access_token")
     if not team_id or not token or d.get("token_type", "bot") != "bot":
         return RedirectResponse(f"{web}?error=slack_oauth_failed", status_code=303)
-    ref = secrets.seal(settings, str(token))
+    ref = secrets_box.seal(settings, {"bot_token": str(token)})
     config = {"bot_user_id": d.get("bot_user_id"), "app_id": d.get("app_id"), "scope": d.get("scope")}
     existing = (
         await session.execute(

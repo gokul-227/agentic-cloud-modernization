@@ -1,6 +1,6 @@
 """Slack app connector: OAuth v2 install, request-signature verification and chat.postMessage.
 
-The bot token returned by the OAuth exchange is sealed (see `secrets.py`) before it is stored;
+The bot token returned by the OAuth exchange is sealed (see `secrets_box.py`) before it is stored;
 only the workspace (team) id is used to map events to an organization."""
 
 from __future__ import annotations
