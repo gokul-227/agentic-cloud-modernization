@@ -1,0 +1,37 @@
+name: CI
+# Manual and pull-request triggers only: the owner's GitHub Actions minutes are shared with other
+# private repositories. `make ci` runs the same checks locally.
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: {group: ci-${{ github.ref }}, cancel-in-progress: true}
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: {POSTGRES_USER: acf_owner, POSTGRES_PASSWORD: acf_owner_dev, POSTGRES_DB: acf}
+        ports: ["55450:5432"]
+        options: --health-cmd "pg_isready -U acf_owner" --health-interval 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["56390:6379"]
+    defaults: {run: {working-directory: apps/api}}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --frozen
+      - run: uv run ruff check src tests && uv run ruff format --check src tests
+      - run: uv run pytest -q -p no:logging
+  web:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: apps/web}}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: {node-version: 24, cache: npm, cache-dependency-path: apps/web/package-lock.json}
+      - run: npm ci
+      - run: npm run lint && npm run typecheck && npm test && npm run build

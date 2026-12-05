@@ -36,3 +36,8 @@ The shared Oracle VM never executes untrusted code; there the platform runs cont
 
 ## D-9 Frontend stack — Proposed
 Next.js 16 + React 19 + TypeScript + Tailwind 4 + shadcn/ui + TanStack Query + React Flow + Monaco, matching the spec and the owner's existing RAP stack.
+
+## D-10 Architecture review adoptions — Decided 2026-12-05
+From `ARCHITECTURE_REVIEW.md` §20. None conflicts with D-1…D-9.
+- Adopted in Phase 1: composite tenant foreign keys + `UNIQUE (organization_id, id)` (1.1); transaction-local tenant settings only, tested (1.3); NULL-safe `acf.current_org()` used by every policy (1.4); `users` RLS limited to self and co-members (1.5); separate Postgres for ACF on the VM (1.11, R-F); static client-rendered web app, no SSR container (12.2, R-D); Redis optional, rate limiter fails open (12.3, R-E).
+- Scheduled: Credential Broker + OIDC workload issuer (R-A, Phase 2); Runner Gateway with Actions OIDC (R-B, Phase 7); transactional outbox and policy decision point (Phase 6); BYO LLM keys per org (R-G, Phase 6); Step Functions adapter deferred, Postgres engine on AWS too (R-C).

@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-05 — Phase 1
+- Control-plane API, RLS tenancy, RBAC, audit, web app, CI and container image. See docs/phase-reports/PHASE-1.md.
+
 ## 2026-12-05 — Phase 0
 - Repository created with master specification.
 - Competitor research (AWS Transform, GitHub Copilot, Devin, OpenHands, CAST Highlight, Starko, adjacent tools).

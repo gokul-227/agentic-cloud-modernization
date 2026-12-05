@@ -1,0 +1,65 @@
+# Interim deployment on the shared Oracle VM (also serves Remote AI Platform and Meet-Date-Party).
+# Rules (docs/ARCHITECTURE.md §11, ARCHITECTURE_REVIEW 12.1): hard memory/CPU caps, low CPU shares,
+# high OOM score so ACF is killed before RAP, its own Postgres, no untrusted code execution (D-8).
+# Ingress via Cloudflare Tunnel; no host ports are published. The web app is static (Cloudflare Pages).
+name: acf
+x-guard: &guard
+  restart: unless-stopped
+  cpu_shares: 256
+  oom_score_adj: 800
+  security_opt: ["no-new-privileges:true"]
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+services:
+  postgres:
+    <<: *guard
+    image: pgvector/pgvector:pg16
+    mem_limit: 1g
+    cpus: 0.75
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=40"]
+    environment:
+      POSTGRES_USER: acf_owner
+      POSTGRES_PASSWORD: ${ACF_OWNER_DB_PASSWORD:?set in Infisical}
+      POSTGRES_DB: acf
+    volumes: [acf-pg:/var/lib/postgresql/data]
+    networks: [acf]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U acf_owner -d acf"], interval: 5s, retries: 20}
+  redis:
+    <<: *guard
+    image: redis:7-alpine
+    mem_limit: 128m
+    cpus: 0.25
+    command: ["redis-server", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    networks: [acf]
+  migrate:
+    image: ${ACF_API_IMAGE:-ghcr.io/gokul-227/acf-api:latest}
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      ACF_ENVIRONMENT: production
+      ACF_AUTH_MODE: workos
+      ACF_WORKOS_CLIENT_ID: ${ACF_WORKOS_CLIENT_ID:?}
+      ACF_MIGRATION_DATABASE_URL: postgresql+asyncpg://acf_owner:${ACF_OWNER_DB_PASSWORD}@postgres:5432/acf
+      ACF_APP_DB_PASSWORD: ${ACF_APP_DB_PASSWORD:?}
+    depends_on: {postgres: {condition: service_healthy}}
+    networks: [acf]
+    mem_limit: 256m
+  api:
+    <<: *guard
+    image: ${ACF_API_IMAGE:-ghcr.io/gokul-227/acf-api:latest}
+    mem_limit: 384m
+    cpus: 0.5
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      ACF_ENVIRONMENT: production
+      ACF_AUTH_MODE: workos
+      ACF_WORKOS_CLIENT_ID: ${ACF_WORKOS_CLIENT_ID:?}
+      ACF_DATABASE_URL: postgresql+asyncpg://acf_app:${ACF_APP_DB_PASSWORD}@postgres:5432/acf
+      ACF_REDIS_URL: redis://redis:6379/0
+      ACF_CORS_ORIGINS: ${ACF_CORS_ORIGINS:?}
+      ACF_PUBLIC_BASE_URL: ${ACF_PUBLIC_BASE_URL:?}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_started}
+    networks: [acf]
+networks: {acf: {}}
+volumes: {acf-pg: {}}
