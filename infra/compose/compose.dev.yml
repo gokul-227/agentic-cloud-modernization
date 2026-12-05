@@ -1,0 +1,15 @@
+name: acf-dev
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: acf_owner
+      POSTGRES_PASSWORD: acf_owner_dev
+      POSTGRES_DB: acf
+    ports: ["127.0.0.1:55450:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U acf_owner -d acf"], interval: 3s, retries: 20}
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:56390:6379"]
+volumes: {pgdata: {}}
