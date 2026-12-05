@@ -25,8 +25,13 @@ The gateway supports Anthropic, Bedrock, OpenAI, Gemini and OpenAI-compatible AP
 ## D-7 Sandbox technology — Proposed
 Measured: Oracle VM is aarch64, no /dev/kvm, runc only. Firecracker/Kata impossible there. Recommendation: Docker + gVisor `runsc` (systrap) on Linux hosts, egress proxy outside sandbox; Firecracker or ECS-task sandboxes on AWS later.
 
-## D-8 Where untrusted repository code executes — **Open**
-Running customer repos (build/test) on the VM that serves RAP's real users risks RAP if an isolation bug is exploited. Options: (a) keep untrusted execution off the shared VM; run sandboxes on a separate host (the owner's planned second Oracle account, or AWS later); (b) allow it on the shared VM under gVisor with strict caps and accept the residual risk; (c) only analysis without execution until a separate host exists. Recommendation: (a), with (c) as the interim behaviour; development and testing on the owner's Mac.
+## D-8 Where untrusted repository code executes — **Decided 2026-12-05**
+Owner instruction: follow how the competitors do it. Evidence (docs/research/evidence): every competitor separates the reasoning control plane from execution, and none runs customer code on hosts shared with other products. Copilot: ephemeral GitHub Actions runner, managed cloud sandbox, or customer-registered host. Devin: dedicated VM per session; Outposts/dedicated Devbox move execution into the customer's network while the "brain" stays central. OpenHands: Docker/K8s/remote workspaces, self-hosted. AWS Transform: build/test on the customer's machine or account. Starko: dedicated ephemeral cloud sandbox per run.
+Decision: pluggable `SandboxProvider` backends, in this order:
+1. **Customer CI runner** (Copilot pattern): the run executes as a GitHub Actions workflow in the customer's own repository, on their runners and minutes, with our sandbox-agent streaming events back. Zero untrusted code on our hosts.
+2. **Customer-hosted runner** (Devin Outposts / OpenHands self-hosted pattern): a small runner the customer installs in their network; it claims runs from our queue over outbound HTTPS.
+3. **Local Docker + gVisor**: development on the owner's Mac and, later, a dedicated execution host (second Oracle account or AWS) that runs nothing else.
+The shared Oracle VM never executes untrusted code; there the platform runs control, orchestration and analysis only (static analysis reads files, never runs them).
 
 ## D-9 Frontend stack — Proposed
 Next.js 16 + React 19 + TypeScript + Tailwind 4 + shadcn/ui + TanStack Query + React Flow + Monaco, matching the spec and the owner's existing RAP stack.
