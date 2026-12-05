@@ -5,15 +5,21 @@ labelled with origin='ai' and a confidence no higher than 0.8."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import posixpath
+import re
 
 from acf.config import Settings
 from acf.domains.review.analyzers.base import RawFinding, Snapshot
-from acf.domains.review.gateway import complete_json
+from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, mapping_digest
+from acf.domains.review.gateway import NoModelAvailable, complete_json
 from acf.domains.review.models import AREAS, SEVERITIES
 
-BUDGET = 16_000
+# Groq's free tier allows roughly 8k tokens per minute for large models, so the review is split in
+# two calls with compact inputs: findings/summary first, then the three-cloud options.
+BUDGET = 12_000
+CLOUD_RETRY_DELAY = 30.0  # seconds to wait before retrying a rate-limited cloud-options call
 KEY_FILES = (
     "readme.md",
     "package.json",
@@ -41,13 +47,139 @@ Return ONLY a JSON object:
 {"summary": str (4-6 sentences, plain language, for a CTO),
  "product_understanding": str,
  "requirements_refined": [str] (rewritten, testable requirements; max 10),
- "target_architecture": {"cloud": str, "overview": str, "components": [{"name": str, "service": str, "why": str}], "migration_steps": [str]},
  "feature_suggestions": [{"title": str, "kind": "new"|"enhance", "why": str, "effort": "S"|"M"|"L"}],
  "findings": [{"area": one of AREAS, "severity": "critical"|"high"|"medium"|"low"|"info", "title": str, "description": str,
    "recommendation": str, "effort": "S"|"M"|"L", "confidence": number 0-1, "evidence_paths": [str]}]}
 Rules: only claim what the provided material supports; cite file paths exactly as given; do not repeat
-the analyzer findings listed; prefer fewer, high-value findings (max 15); name concrete managed services
-for the target cloud; costs as relative guidance, never invented prices."""
+the analyzer findings listed; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices."""
+
+CLOUD_SYSTEM = """You are a principal cloud architect. Propose a target architecture for the product on ALL
+THREE clouds (AWS, Azure, Google Cloud), even if the customer uses none of them today.
+Return ONLY a JSON object:
+{"cloud_options": {"aws": OPTION, "azure": OPTION, "gcp": OPTION},
+ "recommended_cloud": "aws"|"azure"|"gcp",
+ "recommendation_reason": str (2-4 sentences)}
+OPTION = {"overview": str (2-3 sentences), "components": [{"name": str, "service": str, "why": str}] (max 8),
+ "migration_steps": [str] (max 6), "strengths": [str] (max 4), "trade_offs": [str] (max 4),
+ "relative_cost": {"level": "lower"|"similar"|"higher", "reasoning": str}}
+Rules: use the deterministic service mapping as the starting point and name concrete managed services;
+relative_cost compares this cloud with the other two for THIS workload; NEVER state prices, currency
+amounts or percentages of savings; only claim what the provided material supports. If the customer has a
+preferred cloud, still fill all three options; recommended_cloud is your honest pick."""
+
+LEVELS = ("lower", "similar", "higher")
+_MONEY = re.compile(r"[$€£¥]\s?\d|\d[\d,.]*\s?(?:usd|eur|gbp|dollars?|euros?)\b|\d+(?:\.\d+)?\s?%", re.I)
+
+
+class InvalidCloudOptions(ValueError):
+    pass
+
+
+def _clean(text: object, limit: int = 600) -> str:
+    """Drop sentences that state prices or savings figures (never invented prices)."""
+    s = str(text or "").strip()
+    if _MONEY.search(s):
+        s = " ".join(p for p in re.split(r"(?<=[.!?])\s+", s) if not _MONEY.search(p))
+    return s[:limit]
+
+
+def _strs(v: object, n: int) -> list[str]:
+    return [c for c in (_clean(x, 400) for x in (v if isinstance(v, list) else [])[:n]) if c]
+
+
+def validate_cloud_options(data: dict, preferred: str | None) -> dict:
+    """Normalise the model's cloud-options output. Raises InvalidCloudOptions if unusable."""
+    raw = data.get("cloud_options")
+    if not isinstance(raw, dict):
+        raise InvalidCloudOptions("cloud_options missing")
+    options: dict[str, dict] = {}
+    for c in CLOUDS:
+        o = raw.get(c)
+        if not isinstance(o, dict) or not str(o.get("overview") or "").strip():
+            raise InvalidCloudOptions(f"option for {c} missing")
+        comps = [
+            {
+                "name": _clean(x.get("name"), 120),
+                "service": _clean(x.get("service"), 160),
+                "why": _clean(x.get("why"), 400),
+            }
+            for x in (o.get("components") if isinstance(o.get("components"), list) else [])[:8]
+            if isinstance(x, dict) and x.get("name") and x.get("service")
+        ]
+        rc = o.get("relative_cost")
+        level, reasoning = (rc.get("level"), rc.get("reasoning")) if isinstance(rc, dict) else (rc, "")
+        level = str(level or "").lower()
+        options[c] = {
+            "cloud": CLOUD_LABEL[c],
+            "overview": _clean(o.get("overview")),
+            "components": comps,
+            "migration_steps": _strs(o.get("migration_steps"), 6),
+            "strengths": _strs(o.get("strengths"), 4),
+            "trade_offs": _strs(o.get("trade_offs"), 4),
+            "relative_cost": {"level": level if level in LEVELS else None, "reasoning": _clean(reasoning, 400)},
+        }
+    rec = str(data.get("recommended_cloud") or "").lower()
+    if rec not in CLOUDS:
+        if preferred in CLOUDS:
+            rec = preferred
+        else:
+            raise InvalidCloudOptions("recommended_cloud missing")
+    target = preferred if preferred in CLOUDS else rec
+    return {
+        "cloud_options": options,
+        "recommended_cloud": rec,
+        "recommendation_reason": _clean(data.get("recommendation_reason")),
+        # Backward compatibility for older report views: the option for the target cloud.
+        "target_architecture": {
+            k: v for k, v in options[target].items() if k in ("cloud", "overview", "components", "migration_steps")
+        },
+    }
+
+
+def cloud_digest(
+    profile: dict,
+    mapping: list[dict[str, object]],
+    requirements: list[tuple[str, str]],
+    summary: str | None,
+    prior: list[RawFinding],
+    stage: str,
+    cloud: str | None,
+) -> str:
+    keep = (
+        "languages",
+        "frameworks",
+        "clouds_detected",
+        "datastores",
+        "has_docker",
+        "has_kubernetes",
+        "has_ci",
+        "has_iac",
+    )
+    parts = [
+        f"Product stage: {stage}. Customer's preferred cloud: {cloud or 'undecided'}.",
+        "Stack: " + json.dumps({k: profile.get(k) for k in keep if k in profile}, default=str)[:800],
+        "Deterministic service mapping:\n" + mapping_digest(mapping),
+    ]
+    if summary:
+        parts.append("Review summary: " + str(summary)[:1200])
+    for name, text in requirements[:2]:
+        parts.append(f"Requirements ({name}): {text[:1200]}")
+    rel = [f for f in prior if f.area in ("architecture", "cloud", "cost", "performance")][:15]
+    if rel:
+        parts.append("Relevant findings: " + "; ".join(f"[{f.severity}] {f.title}" for f in rel))
+    return "\n\n".join(parts)[:6000]
+
+
+async def cloud_options(settings: Settings, digest_text: str, preferred: str | None) -> tuple[dict, str]:
+    """Second AI call. Retries once after a pause if the provider rate-limited us."""
+    try:
+        data, model = await complete_json(settings, CLOUD_SYSTEM, digest_text, max_tokens=3000)
+    except NoModelAvailable as exc:
+        if not re.search(r"429|rate", str(exc), re.I):
+            raise
+        await asyncio.sleep(CLOUD_RETRY_DELAY)
+        data, model = await complete_json(settings, CLOUD_SYSTEM, digest_text, max_tokens=3000)
+    return validate_cloud_options(data, preferred), model
 
 
 def digest(
@@ -93,12 +225,15 @@ async def review(
     prior: list[RawFinding],
     stage: str,
     cloud: str | None,
+    mapping: list[dict[str, object]] | None = None,
 ) -> tuple[list[RawFinding], dict, str]:
+    """Returns (findings, extra, model). extra["partial"] holds a reason when the cloud-options call
+    failed; the findings/summary are still valid then."""
     data, model = await complete_json(
         settings,
         SYSTEM.replace("AREAS", "|".join(AREAS)),
         digest(snap, requirements, profile, prior, stage, cloud),
-        max_tokens=3500,
+        max_tokens=2500,
     )
     known = set(snap.files) if snap else set()
     out = []
@@ -139,7 +274,15 @@ async def review(
                     0.6,
                 )
             )
-    extra = {
-        k: data.get(k) for k in ("summary", "product_understanding", "requirements_refined", "target_architecture")
-    }
+    extra: dict[str, object] = {k: data.get(k) for k in ("summary", "product_understanding", "requirements_refined")}
+    preferred = cloud if cloud in CLOUDS else None
+    try:
+        opts, _ = await cloud_options(
+            settings,
+            cloud_digest(profile, mapping or [], requirements, data.get("summary"), prior + out, stage, cloud),
+            preferred,
+        )
+        extra.update(opts)
+    except (NoModelAvailable, InvalidCloudOptions) as exc:
+        extra["partial"] = f"cloud options unavailable: {str(exc)[:300]}"
     return out, extra, model

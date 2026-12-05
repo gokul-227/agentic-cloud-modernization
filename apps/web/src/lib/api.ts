@@ -154,7 +154,7 @@ export type Review = {
   overall_score: number | null;
   summary: string | null;
   coverage: {
-    ai?: { used: boolean; model?: string; reason?: string };
+    ai?: { used: boolean; model?: string; reason?: string; partial?: boolean; partial_reason?: string };
     dependencies?: { checked: boolean; pinned_dependencies?: number; vulnerable_packages?: number; error?: string; reason?: string };
     not_analysed?: Area[];
     files_analysed?: number;

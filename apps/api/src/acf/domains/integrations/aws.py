@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
@@ -44,6 +46,7 @@ DB_PORTS = {
 }
 OLD_GENERATIONS = ("t1.", "t2.", "m1.", "m2.", "m3.", "m4.", "c1.", "c3.", "c4.", "r3.", "r4.", "i2.")
 KEY_MAX_AGE_DAYS = 90
+REGION_WORKERS = 8
 _BOTO = Config(retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=10, read_timeout=30)
 
 
@@ -158,9 +161,15 @@ class _Scan:
         self.inventory: dict[str, int] = {}
         self.errors: dict[str, str] = {}
         self.checked: list[str] = []
+        self._lock = threading.Lock()  # regions are scanned concurrently
 
     def client(self, name: str, region: str) -> Any:
-        return self.s.client(name, region_name=region, config=_BOTO)
+        with self._lock:  # boto3 sessions are not thread-safe when creating clients
+            return self.s.client(name, region_name=region, config=_BOTO)
+
+    def count(self, key: str, n: int) -> None:
+        with self._lock:
+            self.inventory[key] = self.inventory.get(key, 0) + n
 
     def add(
         self,
@@ -175,27 +184,36 @@ class _Scan:
         effort: str = "small",
         **extra: object,
     ) -> None:
-        self.findings.append(
-            RawFinding(
-                area,
-                severity,
-                title,
-                description,
-                recommendation,
-                f"aws.{rule}",
-                _ev(region, resource, **extra),
-                effort,
-            )
+        finding = RawFinding(
+            area,
+            severity,
+            title,
+            description,
+            recommendation,
+            f"aws.{rule}",
+            _ev(region, resource, **extra),
+            effort,
         )
+        with self._lock:
+            self.findings.append(finding)
 
     def run(self, check: str, fn: Any, *args: object) -> None:
         try:
             fn(*args)
-            self.checked.append(check)
+            with self._lock:
+                self.checked.append(check)
         except ClientError as exc:
-            self.errors[check] = exc.response["Error"].get("Code", "ClientError")
+            with self._lock:
+                self.errors[check] = exc.response["Error"].get("Code", "ClientError")
         except BotoCoreError as exc:
-            self.errors[check] = type(exc).__name__
+            with self._lock:
+                self.errors[check] = type(exc).__name__
+
+    def region(self, region: str) -> None:
+        self.run(f"ec2:{region}", self.ec2, region)
+        self.run(f"ebs:{region}", self.ebs, region)
+        self.run(f"security_groups:{region}", self.security_groups, region)
+        self.run(f"rds:{region}", self.rds, region)
 
     # -- EC2 / EBS / security groups
     def ec2(self, region: str) -> None:
@@ -231,7 +249,7 @@ class _Scan:
                             instance_type=itype,
                             state=state,
                         )
-        self.inventory["ec2_instances"] = self.inventory.get("ec2_instances", 0) + n
+        self.count("ec2_instances", n)
 
     def ebs(self, region: str) -> None:
         ec2 = self.client("ec2", region)
@@ -275,7 +293,7 @@ class _Scan:
                         region,
                         vid,
                     )
-        self.inventory["ebs_volumes"] = self.inventory.get("ebs_volumes", 0) + n
+        self.count("ebs_volumes", n)
 
     def security_groups(self, region: str) -> None:
         ec2 = self.client("ec2", region)
@@ -411,7 +429,7 @@ class _Scan:
                         dbid,
                         instance_class=cls,
                     )
-        self.inventory["rds_instances"] = self.inventory.get("rds_instances", 0) + n
+        self.count("rds_instances", n)
 
     # -- IAM (global)
     def iam(self) -> None:
@@ -511,17 +529,35 @@ class _Scan:
             )
 
 
+def enabled_regions(sc: _Scan, fallback: list[str]) -> tuple[list[str], dict[str, object]]:
+    """All regions enabled for the account, as seen by the assumed role; the connection's configured
+    regions if the role may not call DescribeRegions."""
+    home = fallback[0] if fallback else "us-east-1"
+    try:
+        resp = sc.client("ec2", home).describe_regions(AllRegions=False)
+        found = sorted(r["RegionName"] for r in resp.get("Regions", []) if REGION_RE.match(r.get("RegionName", "")))
+        if found:
+            return found, {"source": "describe_regions"}
+        reason = "DescribeRegions returned no regions"
+    except ClientError as exc:
+        reason = f"DescribeRegions denied ({exc.response['Error'].get('Code', 'error')})"
+    except BotoCoreError as exc:
+        reason = f"DescribeRegions failed ({type(exc).__name__})"
+    return list(fallback) or ["us-east-1"], {"source": "connection", "reason": reason}
+
+
 def scan(role_arn: str, external_id: str, regions: list[str]) -> tuple[list[RawFinding], dict[str, object]]:
-    """Assume the role and collect read-only inventory and findings. Each check fails independently."""
+    """Assume the role and collect read-only inventory and findings across all enabled regions.
+
+    Regions are scanned concurrently (bounded pool); each check in each region fails independently
+    and is recorded in ``errors``. Global services (IAM, S3 listing, Cost Explorer) run once."""
     creds = assume(role_arn, external_id)
     session = boto3.Session(**creds)
     m = ROLE_ARN_RE.match(role_arn)
     sc = _Scan(session, m.group(1) if m else "unknown")
-    for region in regions:
-        sc.run(f"ec2:{region}", sc.ec2, region)
-        sc.run(f"ebs:{region}", sc.ebs, region)
-        sc.run(f"security_groups:{region}", sc.security_groups, region)
-        sc.run(f"rds:{region}", sc.rds, region)
+    regions, discovery = enabled_regions(sc, regions)
+    with ThreadPoolExecutor(max_workers=min(REGION_WORKERS, len(regions)), thread_name_prefix="aws-scan") as pool:
+        list(pool.map(sc.region, regions))
     sc.run("s3", sc.s3)
     sc.run("iam", sc.iam)
     sc.run("cost_explorer", sc.cost)
@@ -529,7 +565,9 @@ def scan(role_arn: str, external_id: str, regions: list[str]) -> tuple[list[RawF
         "provider": "aws",
         "account": sc.account,
         "regions": regions,
-        "checks_ok": sc.checked,
+        "region_discovery": discovery,
+        "regions_with_errors": sorted({k.split(":", 1)[1] for k in sc.errors if ":" in k}),
+        "checks_ok": sorted(sc.checked),
         "errors": sc.errors,
         "inventory": sc.inventory,
         "findings": len(sc.findings),

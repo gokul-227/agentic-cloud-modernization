@@ -215,6 +215,56 @@ def test_scanner_old_keys_and_isolated_failures(aws_env):
     assert "iam" in stats["checks_ok"] and stats["account"] == ACCOUNT
 
 
+def test_scanner_covers_all_enabled_regions(aws_env):
+    role_arn = _role()
+    boto3.client("ec2", region_name="us-east-1").run_instances(ImageId="ami-12c6146b", MinCount=1, MaxCount=1)
+    euw = boto3.client("ec2", region_name="eu-west-1")
+    euw.run_instances(ImageId="ami-12c6146b", MinCount=1, MaxCount=1, InstanceType="m4.large")
+    boto3.client("ec2", region_name="ap-southeast-2").create_volume(AvailabilityZone="ap-southeast-2a", Size=5)
+    findings, stats = aws.scan(role_arn, "acf-external", ["us-east-1"])  # configured region is only the start
+    assert stats["region_discovery"] == {"source": "describe_regions"}
+    assert {"us-east-1", "eu-west-1", "ap-southeast-2"} <= set(stats["regions"]) and len(stats["regions"]) > 3
+    assert stats["inventory"]["ec2_instances"] == 2 and stats["inventory"]["ebs_volumes"] >= 1
+    assert {f"ec2:{r}" for r in stats["regions"]} <= set(stats["checks_ok"])
+    assert stats["checks_ok"].count("iam") == 1 and stats["checks_ok"].count("s3") == 1  # global services once
+    regions = {e["region"] for f in findings for e in f.evidence}
+    assert {"eu-west-1", "ap-southeast-2"} <= regions
+    assert not stats["errors"] and stats["regions_with_errors"] == []
+
+
+def test_scanner_falls_back_and_records_region_failures(aws_env, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    role_arn = _role()
+    real_client, real_ec2 = aws._Scan.client, aws._Scan.ec2
+
+    class Denied:
+        def describe_regions(self, **_):
+            raise ClientError({"Error": {"Code": "UnauthorizedOperation"}}, "DescribeRegions")
+
+    def client(self, name, region):
+        if name == "ec2" and region == "eu-central-1" and not getattr(self, "_probed", False):
+            self._probed = True
+            return Denied()
+        return real_client(self, name, region)
+
+    def ec2(self, region):
+        if region == "eu-west-2":
+            raise ClientError({"Error": {"Code": "AuthFailure"}}, "DescribeInstances")
+        return real_ec2(self, region)
+
+    monkeypatch.setattr(aws._Scan, "client", client)
+    monkeypatch.setattr(aws._Scan, "ec2", ec2)
+    _, stats = aws.scan(role_arn, "acf-external", ["eu-central-1", "eu-west-2"])
+    assert stats["regions"] == ["eu-central-1", "eu-west-2"]
+    assert stats["region_discovery"] == {
+        "source": "connection",
+        "reason": "DescribeRegions denied (UnauthorizedOperation)",
+    }
+    assert stats["errors"] == {"ec2:eu-west-2": "AuthFailure"} and stats["regions_with_errors"] == ["eu-west-2"]
+    assert "ebs:eu-west-2" in stats["checks_ok"] and "ec2:eu-central-1" in stats["checks_ok"]
+
+
 async def test_verify_denied_is_reported_not_faked(client, make_user, aws_env, monkeypatch):
     u = await make_user("awsd")
     await u.create_org()
