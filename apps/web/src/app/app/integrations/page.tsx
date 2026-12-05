@@ -5,7 +5,9 @@ import { Bot, Cloud, Code2, Copy, MessageSquare, Ticket, Activity } from "lucide
 import Link from "next/link";
 import { useState } from "react";
 import { Badge, Button, Card, ErrorNotice, Loading, PageHeader, Table, Td, fmtDate } from "@/components/ui";
+import { CloudConnect } from "@/components/cloud/CloudConnect";
 import { API_URL, api, isTracker, type Connector, type Integration, type Tracker } from "@/lib/api";
+import { CLOUD_PROVIDERS, type CloudProvider } from "@/lib/cloud";
 
 const CATEGORIES: { key: Connector["category"]; label: string; icon: typeof Bot }[] = [
   { key: "code", label: "Code", icon: Code2 },
@@ -121,7 +123,10 @@ export default function IntegrationsHub() {
                     <div key={c.key} className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
                       <div className="mb-2 flex items-center justify-between">
                         <span className="font-medium">{c.name}</span>
-                        <Badge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</Badge>
+                        <span className="flex gap-1">
+                          {c.extra?.verification === "unverified" && <Badge tone="amber">Unverified</Badge>}
+                          <Badge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</Badge>
+                        </span>
                       </div>
                       <p className="text-sm text-slate-600 dark:text-slate-400">{c.description}</p>
                       {!!c.reads.length && <p className="mt-2 text-xs text-slate-500">Reads: {c.reads.join(", ")}</p>}
@@ -140,6 +145,9 @@ export default function IntegrationsHub() {
                         >
                           Connect {c.name}
                         </Button>
+                      )}
+                      {(CLOUD_PROVIDERS as readonly string[]).includes(c.key) && c.status === "available" && (
+                        <CloudConnect provider={c.key as CloudProvider} />
                       )}
                       {c.key === "upload" || c.key === "public_git" ? (
                         <Link className="mt-3 inline-block text-sm text-brand-600 hover:underline" href="/app/projects/">Add on a project →</Link>

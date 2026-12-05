@@ -251,8 +251,11 @@ async def start_review(project_id: uuid.UUID, body: ReviewIn, ctx: OrgDep) -> Re
     if body.source_ids:
         stmt = stmt.where(ProductSource.id.in_(body.source_ids))
     ids = [str(i) for i in (await ctx.session.execute(stmt)).scalars()]
-    if not ids:
-        raise ProblemError(422, "no_sources", "Add requirements, a code archive or a repository before reviewing")
+    has_cloud = isinstance((p.settings or {}).get("cloud"), dict)
+    if not ids and not has_cloud:
+        raise ProblemError(
+            422, "no_sources", "Add requirements, a code archive, a repository or a cloud connection before reviewing"
+        )
     active = Review.project_id == p.id, Review.status.in_(["queued", "running"])
     stale = Review.created_at < func.now() - text("interval '30 minutes'")
     await ctx.session.execute(

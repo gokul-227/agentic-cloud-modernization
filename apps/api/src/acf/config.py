@@ -64,6 +64,16 @@ class Settings(BaseSettings):
     # Fernet key (urlsafe base64, 32 bytes) used to encrypt OAuth tokens at rest.
     encryption_key: SecretStr | None = None
 
+    # Cloud connectors (read-only). AWS: the platform's own IAM principal that customers' roles trust;
+    # its credentials come from the standard AWS environment/instance profile, never from customers.
+    aws_platform_principal_arn: str | None = None
+    aws_template_url: str | None = None  # public (e.g. S3) copy of the role template for quick-create
+    # Azure/GCP workload identity federation: the platform signs short-lived assertions with this key;
+    # the issuer must serve /.well-known/openid-configuration and the JWKS publicly.
+    cloud_oidc_issuer: str | None = None
+    cloud_oidc_private_key: SecretStr | None = None
+    cloud_oidc_key_id: str = "acf-cloud-1"
+
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
     rate_limit_per_minute: int = 600
     log_level: str = "INFO"
