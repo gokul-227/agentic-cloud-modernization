@@ -2,6 +2,7 @@
 
 from acf.domains.audit.models import AuditEvent
 from acf.domains.identity.models import ApiKey, User
+from acf.domains.review.models import Finding, ProductSource, Review
 from acf.domains.tenancy.models import (
     IdempotencyRecord,
     Invitation,
@@ -16,11 +17,14 @@ __all__ = [
     "ApiKey",
     "AuditEvent",
     "Environment",
+    "Finding",
     "IdempotencyRecord",
     "Invitation",
     "Membership",
     "Organization",
+    "ProductSource",
     "Project",
+    "Review",
     "Role",
     "RoleAssignment",
     "User",

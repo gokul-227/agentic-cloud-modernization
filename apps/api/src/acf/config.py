@@ -28,6 +28,20 @@ class Settings(BaseSettings):
     workos_client_id: str | None = None
     workos_issuer: str = "https://api.workos.com"
 
+    # Model gateway (D-6). Keys come from Infisical via the environment; none are required.
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "openai/gpt-oss-120b"
+    cloudflare_account_id: str | None = None
+    cloudflare_ai_token: SecretStr | None = None
+    cloudflare_model: str = "@cf/openai/gpt-oss-120b"
+    ollama_url: str | None = None
+    ollama_model: str = "qwen2.5-coder:7b"
+
+    # Product review
+    data_dir: str = "var/data"
+    max_upload_bytes: int = 50_000_000
+    osv_enabled: bool = True
+
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
     rate_limit_per_minute: int = 600
     log_level: str = "INFO"

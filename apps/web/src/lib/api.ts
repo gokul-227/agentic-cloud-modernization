@@ -98,3 +98,101 @@ export type AuditEvent = {
   details: Record<string, unknown>;
   hash: string;
 };
+
+// ---- Product review
+export const AREAS = [
+  "requirements",
+  "architecture",
+  "cloud",
+  "features",
+  "bugs",
+  "security",
+  "code_quality",
+  "performance",
+  "cost",
+] as const;
+export type Area = (typeof AREAS)[number];
+export const AREA_LABEL: Record<Area, string> = {
+  requirements: "Requirements",
+  architecture: "Architecture",
+  cloud: "Cloud",
+  features: "Features",
+  bugs: "Bugs & reliability",
+  security: "Security",
+  code_quality: "Code quality",
+  performance: "Performance",
+  cost: "Cost",
+};
+export type Source = {
+  id: string;
+  project_id: string;
+  kind: "requirements" | "archive" | "git";
+  name: string;
+  origin_url: string | null;
+  size_bytes: number;
+  stats: Record<string, number>;
+  created_at: string;
+};
+export type TargetArchitecture = {
+  cloud: string;
+  overview: string;
+  components: { name: string; service: string; why: string }[];
+  migration_steps: string[];
+};
+export type Review = {
+  id: string;
+  project_id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  stage: string | null;
+  product_stage: string;
+  target_cloud: string | null;
+  source_ids: string[];
+  profile: Record<string, unknown> & {
+    ai?: { product_understanding?: string; requirements_refined?: string[]; target_architecture?: TargetArchitecture };
+  };
+  scores: Partial<Record<Area, number | null>>;
+  overall_score: number | null;
+  summary: string | null;
+  coverage: {
+    ai?: { used: boolean; model?: string; reason?: string };
+    dependencies?: { checked: boolean; pinned_dependencies?: number; vulnerable_packages?: number; error?: string; reason?: string };
+    not_analysed?: Area[];
+    files_analysed?: number;
+  };
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  finding_counts: Record<string, number>;
+};
+export type Evidence = { type: string; path?: string; line?: number; snippet?: string; source?: string; id?: string; url?: string };
+export type Finding = {
+  id: string;
+  review_id: string;
+  area: Area;
+  severity: "critical" | "high" | "medium" | "low" | "info";
+  title: string;
+  description: string;
+  recommendation: string;
+  rule_id: string;
+  origin: "analyzer" | "ai";
+  confidence: number;
+  effort: "S" | "M" | "L" | null;
+  evidence: Evidence[];
+  status: "open" | "accepted" | "dismissed" | "fixed";
+  status_reason: string | null;
+};
+
+/** Multipart upload (the JSON client cannot send files). */
+export async function uploadArchive(projectId: string, file: File): Promise<Source> {
+  const form = new FormData();
+  form.append("file", file);
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const token = session.token();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (session.org()) headers["X-Organization-Id"] = session.org()!;
+  const res = await fetch(`${API_URL}/api/v1/projects/${projectId}/sources/archive`, { method: "POST", headers, body: form });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, data.code ?? `http_${res.status}`, data.title ?? res.statusText, data.detail, data);
+  return data as Source;
+}

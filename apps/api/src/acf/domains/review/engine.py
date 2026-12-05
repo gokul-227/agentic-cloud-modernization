@@ -1,0 +1,188 @@
+"""Runs a product review: load sources, run analyzers, optional AI pass, score, persist.
+
+Runs in-process as a background task for now (architecture review: separate worker later). It
+uses its own transaction bound to the review's organization so row-level security applies.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+from sqlalchemy import select, update
+
+from acf.api.deps import _bind
+from acf.config import Settings, get_settings
+from acf.db import sessionmaker
+from acf.domains.review import ai
+from acf.domains.review.analyzers import dependencies, infra, inventory, quality, requirements, security
+from acf.domains.review.analyzers.base import RawFinding, Snapshot, load_zip
+from acf.domains.review.gateway import NoModelAvailable, providers
+from acf.domains.review.models import AREAS, Finding, ProductSource, Review
+
+log = logging.getLogger(__name__)
+WEIGHT = {"critical": 25, "high": 10, "medium": 4, "low": 1, "info": 0}
+_tasks: set[asyncio.Task[None]] = set()
+
+
+def blob_path(settings: Settings, org_id: uuid.UUID, key: str) -> Path:
+    return Path(settings.data_dir) / str(org_id) / key
+
+
+def score(findings: list[RawFinding], analysed: set[str]) -> tuple[dict[str, object], float | None]:
+    scores: dict[str, object] = {}
+    for area in AREAS:
+        if area not in analysed:
+            scores[area] = None
+            continue
+        penalty = sum(
+            WEIGHT[f.severity] * (f.confidence if f.origin == "ai" else 1) for f in findings if f.area == area
+        )
+        scores[area] = max(0, round(100 - penalty))
+    vals = [v for v in scores.values() if isinstance(v, int)]
+    return scores, (round(sum(vals) / len(vals), 1) if vals else None)
+
+
+async def _set(org: uuid.UUID, review_id: uuid.UUID, **values: object) -> None:
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org, user=None, principal="system:review")
+        await s.execute(update(Review).where(Review.id == review_id).values(**values))
+
+
+async def run_review(org_id: uuid.UUID, review_id: uuid.UUID) -> None:
+    settings = get_settings()
+    try:
+        await _run(settings, org_id, review_id)
+    except Exception as exc:
+        log.exception("review %s failed", review_id)
+        await _set(org_id, review_id, status="failed", error=str(exc)[:500], finished_at=datetime.now(UTC))
+
+
+async def _wait_committed(org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
+    for _ in range(50):
+        async with sessionmaker()() as s, s.begin():
+            await _bind(s, org=org_id, user=None, principal="system:review")
+            if (await s.execute(select(Review.id).where(Review.id == review_id))).scalar_one_or_none():
+                return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> None:
+    if not await _wait_committed(org_id, review_id):
+        log.warning("review %s was never committed; abandoning", review_id)
+        return
+    await _set(org_id, review_id, status="running", stage="loading sources", started_at=datetime.now(UTC))
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one()
+        sources = (
+            (await s.execute(select(ProductSource).where(ProductSource.id.in_([uuid.UUID(x) for x in rv.source_ids]))))
+            .scalars()
+            .all()
+        )
+        stage, cloud = rv.product_stage, rv.target_cloud
+
+    snap: Snapshot | None = None
+    reqs: list[tuple[str, str]] = []
+    for src in sources:
+        if src.kind == "requirements" and src.content:
+            reqs.append((src.name, src.content))
+        elif src.storage_key:
+            data = await asyncio.to_thread(blob_path(settings, org_id, src.storage_key).read_bytes)
+            part = await asyncio.to_thread(load_zip, data)
+            if snap is None:
+                snap = part
+            else:  # several archives: namespace by source name
+                for p, f in part.files.items():
+                    snap.files[f"{src.name}/{p}"] = f
+
+    found: list[RawFinding] = []
+    analysed: set[str] = set()
+    coverage: dict[str, object] = {}
+    profile: dict[str, object] = {}
+    for name, text in reqs:
+        found += requirements.scan(name, text)
+        analysed.add("requirements")
+    if snap is not None:
+        await _set(org_id, review_id, stage="static analysis")
+        profile = await asyncio.to_thread(inventory.profile, snap)
+        found += inventory.findings(profile)
+        found += await asyncio.to_thread(security.scan, snap)
+        found += await asyncio.to_thread(infra.scan, snap)
+        found += await asyncio.to_thread(quality.scan, snap)
+        analysed |= {"architecture", "bugs", "security", "code_quality", "performance"}
+        if profile.get("has_iac"):
+            analysed |= {"cloud", "cost"}
+        if settings.osv_enabled:
+            await _set(org_id, review_id, stage="dependency vulnerabilities")
+            dep_findings, dep_stats = await dependencies.scan(snap)
+            found += dep_findings
+            coverage["dependencies"] = dep_stats
+        else:
+            coverage["dependencies"] = {"checked": False, "reason": "disabled by configuration"}
+
+    extra: dict[str, object] = {}
+    if providers(settings) and (snap is not None or reqs):
+        await _set(org_id, review_id, stage="AI architecture, product and cost review")
+        try:
+            ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud)
+            found += ai_findings
+            analysed |= (
+                {"requirements", "architecture", "cloud", "features", "performance", "cost"}
+                if snap
+                else {"requirements", "architecture", "cloud", "features", "cost"}
+            )
+            coverage["ai"] = {"used": True, "model": model}
+        except NoModelAvailable as exc:
+            coverage["ai"] = {"used": False, "reason": f"model providers failed: {exc}"}
+    else:
+        coverage["ai"] = {"used": False, "reason": "no model provider configured" if snap or reqs else "no sources"}
+    coverage["not_analysed"] = [a for a in AREAS if a not in analysed]
+    coverage["files_analysed"] = len(snap.files) if snap else 0
+
+    scores, overall = score(found, analysed)
+    if extra:
+        profile["ai"] = {k: v for k, v in extra.items() if k != "summary"}
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        for f in found:
+            s.add(
+                Finding(
+                    organization_id=org_id,
+                    review_id=review_id,
+                    area=f.area,
+                    severity=f.severity,
+                    title=f.title,
+                    description=f.description,
+                    recommendation=f.recommendation,
+                    rule_id=f.rule_id,
+                    origin=f.origin,
+                    confidence=f.confidence,
+                    effort=f.effort,
+                    evidence=f.evidence,
+                )
+            )
+        await s.execute(
+            update(Review)
+            .where(Review.id == review_id)
+            .values(
+                status="completed",
+                stage=None,
+                profile=profile,
+                scores=scores,
+                overall_score=overall,
+                summary=str(extra.get("summary")) if extra.get("summary") else None,
+                coverage=coverage,
+                finished_at=datetime.now(UTC),
+            )
+        )
+
+
+def schedule(org_id: uuid.UUID, review_id: uuid.UUID) -> None:
+    task = asyncio.get_running_loop().create_task(run_review(org_id, review_id))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)

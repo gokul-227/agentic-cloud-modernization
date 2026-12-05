@@ -23,6 +23,8 @@ os.environ.update(
         "ACF_MIGRATION_DATABASE_URL": OWNER_DSN.replace("postgresql://", "postgresql+asyncpg://") + f"/{TEST_DB}",
         "ACF_RATE_LIMIT_PER_MINUTE": "100000",
         "ACF_LOG_LEVEL": "WARNING",
+        "ACF_OSV_ENABLED": "false",
+        "ACF_DATA_DIR": str(Path(__file__).resolve().parents[1] / "var" / "test-data"),
     }
 )
 API_DIR = Path(__file__).resolve().parents[1]

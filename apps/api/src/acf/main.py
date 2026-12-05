@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from acf.api.routers import access, organizations, workspaces
+from acf.api.routers import access, organizations, reviews, workspaces
 from acf.config import get_settings
 from acf.db import dispose_engine, sessionmaker
 from acf.errors import install_error_handlers
@@ -86,7 +86,7 @@ def create_app() -> FastAPI:
             await s.execute(text("SELECT 1"))
         return {"status": "ready", "redis": "ok" if await limiter.healthy() else "unavailable"}
 
-    for r in (organizations.router, access.router, workspaces.router):
+    for r in (organizations.router, access.router, workspaces.router, reviews.router):
         app.include_router(r)
     return app
 

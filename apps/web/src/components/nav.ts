@@ -21,7 +21,7 @@ export const NAV: NavGroup[] = [
       { label: "Repository explorer", phase: 3 },
       { label: "Repository intelligence", phase: 3 },
       { label: "Architecture explorer", phase: 4 },
-      { label: "Modernization assessment", phase: 4 },
+      { label: "Product reviews", href: "/app/reviews/" }, // spec: modernization assessment
       { label: "Cloud inventory", phase: 4 },
       { label: "Architecture comparison", phase: 5 },
       { label: "Cost intelligence", phase: 5 },
