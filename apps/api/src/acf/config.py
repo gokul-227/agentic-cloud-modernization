@@ -51,6 +51,14 @@ class Settings(BaseSettings):
     github_api_url: str = "https://api.github.com"
     state_secret: SecretStr = SecretStr("dev-only-state-secret-change-me-32-bytes")
 
+    # Ticket trackers (OAuth apps registered once by the platform owner; see docs/integrations/tickets.md)
+    jira_client_id: str | None = None
+    jira_client_secret: SecretStr | None = None
+    linear_client_id: str | None = None
+    linear_client_secret: SecretStr | None = None
+    # Fernet key (urlsafe base64, 32 bytes) used to encrypt OAuth tokens at rest.
+    encryption_key: SecretStr | None = None
+
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
     rate_limit_per_minute: int = 600
     log_level: str = "INFO"

@@ -5,7 +5,7 @@ import { Bot, Cloud, Code2, Copy, MessageSquare, Ticket, Activity } from "lucide
 import Link from "next/link";
 import { useState } from "react";
 import { Badge, Button, Card, ErrorNotice, Loading, PageHeader, Table, Td, fmtDate } from "@/components/ui";
-import { API_URL, api, type Connector, type Integration } from "@/lib/api";
+import { API_URL, api, isTracker, type Connector, type Integration, type Tracker } from "@/lib/api";
 
 const CATEGORIES: { key: Connector["category"]; label: string; icon: typeof Bot }[] = [
   { key: "code", label: "Code", icon: Code2 },
@@ -56,6 +56,12 @@ export default function IntegrationsHub() {
       window.location.href = d.url;
     },
   });
+  const connectTracker = useMutation({
+    mutationFn: (provider: Tracker) => api<{ url: string }>(`/api/v1/integrations/${provider}/install`),
+    onSuccess: (d) => {
+      window.location.href = d.url;
+    },
+  });
   const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
   const disconnect = useMutation({
     mutationFn: (id: string) => api(`/api/v1/integrations/${id}`, { method: "DELETE" }),
@@ -71,7 +77,7 @@ export default function IntegrationsHub() {
       <div className="space-y-6">
         {params?.get("connected") && <p className="rounded-md bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">Connected {params.get("connected")}.</p>}
         {params?.get("error") && <p className="rounded-md bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">Connection failed: {params.get("error")?.replaceAll("_", " ")}.</p>}
-        <ErrorNotice error={connectGithub.error} />
+        <ErrorNotice error={connectGithub.error ?? connectTracker.error} />
         <Card title="Connected">
           {installed.isLoading ? <Loading /> : !installed.data?.length ? (
             <p className="text-sm text-slate-500">
@@ -116,6 +122,15 @@ export default function IntegrationsHub() {
                       {!!c.actions.length && <p className="text-xs text-slate-500">Can: {c.actions.join(", ")}</p>}
                       {c.key === "github" && c.status === "available" && (
                         <Button className="mt-3" loading={connectGithub.isPending} onClick={() => connectGithub.mutate()}>Connect GitHub</Button>
+                      )}
+                      {isTracker(c.key) && c.status === "available" && (
+                        <Button
+                          className="mt-3"
+                          loading={connectTracker.isPending && connectTracker.variables === c.key}
+                          onClick={() => connectTracker.mutate(c.key as Tracker)}
+                        >
+                          Connect {c.name}
+                        </Button>
                       )}
                       {c.key === "upload" || c.key === "public_git" ? (
                         <Link className="mt-3 inline-block text-sm text-brand-600 hover:underline" href="/app/projects/">Add on a project →</Link>

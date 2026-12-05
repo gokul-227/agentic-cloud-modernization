@@ -22,8 +22,14 @@ def handler(req: httpx.Request) -> httpx.Response:
     p = req.url.path
     if p == f"/app/installations/{INSTALL}":
         assert req.headers["authorization"].startswith("Bearer ey")  # app JWT
-        return httpx.Response(200, json={"id": INSTALL, "account": {"login": "acme", "type": "Organization"},
-                                         "repository_selection": "selected"})
+        return httpx.Response(
+            200,
+            json={
+                "id": INSTALL,
+                "account": {"login": "acme", "type": "Organization"},
+                "repository_selection": "selected",
+            },
+        )
     if p == f"/app/installations/{INSTALL}/access_tokens":
         return httpx.Response(201, json={"token": "ghs_test"})
     if p == "/installation/repositories":
@@ -38,8 +44,9 @@ def handler(req: httpx.Request) -> httpx.Response:
 def github_app():
     s = get_settings()
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                            serialization.NoEncryption()).decode()
+    pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
     saved = (s.github_app_id, s.github_app_slug, s.github_private_key, s.github_webhook_secret)
     s.github_app_id, s.github_app_slug = "123", "acf-test"
     s.github_private_key, s.github_webhook_secret = SecretStr(pem), SecretStr("whsec")
@@ -79,28 +86,43 @@ async def test_install_repos_snapshot_and_webhooks(client, make_user, github_app
     repos = (await client.get(f"/api/v1/integrations/{integ['id']}/repositories", headers=u.h())).json()
     assert repos == REPOS
 
-    src = await client.post(f"/api/v1/projects/{pid}/sources/github", headers=u.h(),
-                            json={"integration_id": integ["id"], "repository": "acme/shop"})
+    src = await client.post(
+        f"/api/v1/projects/{pid}/sources/github",
+        headers=u.h(),
+        json={"integration_id": integ["id"], "repository": "acme/shop"},
+    )
     assert src.status_code == 201, src.text
     assert src.json()["kind"] == "github" and src.json()["stats"]["files"] == 4
-    other = await client.post(f"/api/v1/projects/{pid}/sources/github", headers=u.h(),
-                              json={"integration_id": integ["id"], "repository": "acme/secret"})
+    other = await client.post(
+        f"/api/v1/projects/{pid}/sources/github",
+        headers=u.h(),
+        json={"integration_id": integ["id"], "repository": "acme/secret"},
+    )
     assert other.status_code == 403  # not in the installation's selected repositories
 
-    body = json.dumps({"action": "opened", "installation": {"id": INSTALL}, "repository": {"full_name": "acme/shop"},
-                       "pull_request": {"number": 7}}).encode()
-    bad = await client.post("/webhooks/github", content=body, headers={"X-GitHub-Event": "pull_request",
-                                                                       "X-Hub-Signature-256": "sha256=00"})
+    body = json.dumps(
+        {
+            "action": "opened",
+            "installation": {"id": INSTALL},
+            "repository": {"full_name": "acme/shop"},
+            "pull_request": {"number": 7},
+        }
+    ).encode()
+    bad = await client.post(
+        "/webhooks/github", content=body, headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": "sha256=00"}
+    )
     assert bad.status_code == 401
-    ok = await client.post("/webhooks/github", content=body, headers={"X-GitHub-Event": "pull_request",
-                                                                      "X-Hub-Signature-256": sign(body)})
+    ok = await client.post(
+        "/webhooks/github", content=body, headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": sign(body)}
+    )
     assert ok.status_code == 204
     audit = (await client.get("/api/v1/audit-events", headers=u.h())).json()["items"]
     assert any(e["action"] == "github.pull_request" and e["details"]["number"] == 7 for e in audit)
 
     gone = json.dumps({"action": "deleted", "installation": {"id": INSTALL}}).encode()
-    await client.post("/webhooks/github", content=gone, headers={"X-GitHub-Event": "installation",
-                                                                 "X-Hub-Signature-256": sign(gone)})
+    await client.post(
+        "/webhooks/github", content=gone, headers={"X-GitHub-Event": "installation", "X-Hub-Signature-256": sign(gone)}
+    )
     assert (await client.get("/api/v1/integrations", headers=u.h())).json()[0]["status"] == "revoked"
     blocked = await client.get(f"/api/v1/integrations/{integ['id']}/repositories", headers=u.h())
     assert blocked.status_code == 409
