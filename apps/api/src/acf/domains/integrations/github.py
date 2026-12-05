@@ -140,3 +140,33 @@ def manifest(settings: Settings, name: str) -> dict[str, Any]:
         },
         "default_events": ["pull_request", "issue_comment", "push", "installation_repositories"],
     }
+
+
+async def pull_files(settings: Settings, installation_id: int, full_name: str, number: int) -> list[str]:
+    token = await installation_token(settings, installation_id)
+    files: list[str] = []
+    async with _client(settings, token) as c:
+        for page in range(1, 31):  # GitHub returns at most 3000 files
+            r = await c.get(f"/repos/{full_name}/pulls/{number}/files", params={"per_page": 100, "page": page})
+            r.raise_for_status()
+            batch = r.json()
+            files += [f["filename"] for f in batch if f.get("status") != "removed"]
+            if len(batch) < 100:
+                break
+    return files
+
+
+MARKER = "<!-- acf-pr-review -->"
+
+
+async def upsert_comment(settings: Settings, installation_id: int, full_name: str, number: int, body: str) -> None:
+    """Post the bot's review comment, or update its previous one on the same pull request."""
+    token = await installation_token(settings, installation_id)
+    async with _client(settings, token) as c:
+        r = await c.get(f"/repos/{full_name}/issues/{number}/comments", params={"per_page": 100})
+        r.raise_for_status()
+        mine = next((x for x in r.json() if MARKER in (x.get("body") or "")), None)
+        if mine:
+            (await c.patch(f"/repos/{full_name}/issues/comments/{mine['id']}", json={"body": body})).raise_for_status()
+        else:
+            (await c.post(f"/repos/{full_name}/issues/{number}/comments", json={"body": body})).raise_for_status()

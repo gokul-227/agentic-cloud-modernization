@@ -23,7 +23,9 @@ from acf.api.deps import IdentityDep, OrgDep, SessionDep, SettingsDep, _bind
 from acf.api.routers.reviews import SourceOut, _project, _store_archive
 from acf.domains.audit.service import Actor, record
 from acf.domains.integrations import github as gh
+from acf.domains.integrations import pr_review
 from acf.domains.integrations.models import Integration
+from acf.domains.workspace.models import Project
 from acf.errors import Forbidden, NotFound, ProblemError
 from acf.rbac import P
 
@@ -200,7 +202,30 @@ async def webhook(
     details: dict[str, object] = {"event": x_github_event, "action": action}
     if x_github_event == "pull_request":
         pr = payload.get("pull_request") or {}
-        details |= {"repository": (payload.get("repository") or {}).get("full_name"), "number": pr.get("number")}
+        repo = (payload.get("repository") or {}).get("full_name")
+        details |= {"repository": repo, "number": pr.get("number")}
+        if (
+            action in ("opened", "synchronize", "reopened", "ready_for_review")
+            and i.status == "active"
+            and not pr.get("draft")
+        ):
+            linked = (
+                (
+                    await session.execute(
+                        select(Project).where(
+                            Project.settings["github"]["repository"].astext == repo,
+                            Project.settings["github"]["integration_id"].astext == str(integration_id),
+                            Project.settings["github"]["review_prs"].astext == "true",
+                            Project.archived_at.is_(None),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for p in linked:
+                pr_review.schedule(org, p.id, integration_id, int(inst), payload)
+            details["reviews_started"] = len(linked)
     await record(
         session,
         org_id=org,
@@ -254,4 +279,56 @@ async def manifest_callback(settings: SettingsDep, code: str = Query(..., max_le
         f"GitHub App '{d['slug']}' registered. Credentials written to {out.resolve()} (owner-only). "
         "Move them into Infisical, delete the file, and restart the API.",
         media_type="text/plain",
+    )
+
+
+class GitHubLinkIn(BaseModel):
+    integration_id: uuid.UUID
+    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    review_prs: bool = False
+
+
+@router.put("/api/v1/projects/{project_id}/github")
+async def link_repository(
+    project_id: uuid.UUID, body: GitHubLinkIn, ctx: OrgDep, settings: SettingsDep
+) -> dict[str, object]:
+    """Link a project to one repository of a GitHub installation and opt in to pull-request reviews."""
+    p = await _project(ctx, project_id)
+    await ctx.require_scoped(P.PROJECT_UPDATE, workspace_id=p.workspace_id, project_id=p.id)
+    _require_configured(settings)
+    i = await _integration(ctx, body.integration_id)
+    try:
+        allowed = {r["full_name"] for r in await gh.repositories(settings, int(i.external_id))}
+    except httpx.HTTPError as exc:
+        raise ProblemError(502, "github_error", "GitHub request failed") from exc
+    if body.repository not in allowed:
+        raise Forbidden("repository not included in this GitHub installation")
+    link = {"integration_id": str(i.id), "repository": body.repository, "review_prs": body.review_prs}
+    p.settings = {**(p.settings or {}), "github": link}
+    await record(
+        ctx.session,
+        org_id=ctx.org_id,
+        actor=ctx.actor,
+        action="project.github_linked",
+        resource_type="project",
+        resource_id=p.id,
+        details=link,
+        ip_address=ctx.ip,
+    )
+    return link
+
+
+@router.delete("/api/v1/projects/{project_id}/github", status_code=204)
+async def unlink_repository(project_id: uuid.UUID, ctx: OrgDep) -> None:
+    p = await _project(ctx, project_id)
+    await ctx.require_scoped(P.PROJECT_UPDATE, workspace_id=p.workspace_id, project_id=p.id)
+    p.settings = {k: v for k, v in (p.settings or {}).items() if k != "github"}
+    await record(
+        ctx.session,
+        org_id=ctx.org_id,
+        actor=ctx.actor,
+        action="project.github_unlinked",
+        resource_type="project",
+        resource_id=p.id,
+        ip_address=ctx.ip,
     )
