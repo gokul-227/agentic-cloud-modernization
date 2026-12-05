@@ -17,11 +17,13 @@ from sqlalchemy import select, update
 from acf.api.deps import _bind
 from acf.config import Settings, get_settings
 from acf.db import sessionmaker
+from acf.domains.integrations import cloud as cloud_connector
 from acf.domains.review import ai
 from acf.domains.review.analyzers import dependencies, infra, inventory, quality, requirements, security
 from acf.domains.review.analyzers.base import RawFinding, Snapshot, load_zip
 from acf.domains.review.gateway import NoModelAvailable, providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
+from acf.domains.workspace.models import Project
 
 log = logging.getLogger(__name__)
 WEIGHT = {"critical": 25, "high": 10, "medium": 4, "low": 1, "info": 0}
@@ -85,6 +87,8 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> N
             .all()
         )
         stage, cloud = rv.product_stage, rv.target_cloud
+        project_settings = (await s.execute(select(Project.settings).where(Project.id == rv.project_id))).scalar()
+    cloud_conn = (project_settings or {}).get("cloud") or {}
 
     snap: Snapshot | None = None
     reqs: list[tuple[str, str]] = []
@@ -124,6 +128,22 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> N
             coverage["dependencies"] = dep_stats
         else:
             coverage["dependencies"] = {"checked": False, "reason": "disabled by configuration"}
+
+    if isinstance(cloud_conn, dict) and cloud_conn.get("integration_id"):
+        await _set(org_id, review_id, stage="cloud inventory (read-only)")
+        try:
+            cloud_findings, cloud_stats = await cloud_connector.scan_for_review(
+                settings, org_id, uuid.UUID(str(cloud_conn["integration_id"]))
+            )
+            found += cloud_findings
+            coverage["cloud"] = {**cloud_stats, "checked": True}
+            if cloud_stats.get("checks_ok") != []:  # AWS: at least one check succeeded
+                analysed |= {"cloud", "cost", "security"}
+        except cloud_connector.CloudScanError as exc:
+            coverage["cloud"] = {"checked": False, "reason": str(exc)}
+        except Exception as exc:  # never fail the whole review because a cloud API misbehaved
+            log.exception("cloud scan failed for review %s", review_id)
+            coverage["cloud"] = {"checked": False, "reason": f"cloud scan error ({type(exc).__name__})"}
 
     extra: dict[str, object] = {}
     if providers(settings) and (snap is not None or reqs):

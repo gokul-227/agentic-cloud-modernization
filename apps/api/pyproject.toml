@@ -7,6 +7,7 @@ license = { text = "Proprietary" }
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "boto3>=1.44.19",
     "email-validator>=2.4.0",
     "fastapi>=0.165.2",
     "httpx>=0.29.0",
@@ -46,6 +47,7 @@ plugins = ["pydantic.mypy"]
 
 [dependency-groups]
 dev = [
+    "moto[ec2,iam,rds,s3,sts]>=5.2.6",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

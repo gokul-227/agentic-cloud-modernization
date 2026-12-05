@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 import { Badge, Button, Card, ErrorNotice, Field, Input, Loading, PageHeader, Select, Table, Td, fmtDate } from "@/components/ui";
+import { ProjectCloud } from "@/components/cloud/ProjectCloud";
 import { ProductReview } from "@/components/review/ProductReview";
 import { api, type Environment, type Project } from "@/lib/api";
 
@@ -50,6 +51,9 @@ function Detail() {
       />
       <ErrorNotice error={archive.error} />
       <h2 className="mb-3 text-lg font-semibold">Product review</h2>
+      <div className="mb-6">
+        <ProjectCloud projectId={id} />
+      </div>
       <ProductReview projectId={id} />
       <h2 className="mt-10 mb-3 text-lg font-semibold">Environments</h2>
       <div className="grid gap-6 lg:grid-cols-3">

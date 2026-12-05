@@ -207,6 +207,7 @@ export type Connector = {
   reads: string[];
   actions: string[];
   status: "available" | "needs_platform_setup" | "planned";
+  extra?: Record<string, string>;
 };
 export type Integration = {
   id: string;
