@@ -4,3 +4,8 @@ __pycache__/
 .env*
 !.env.example
 *.log
+# Python
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

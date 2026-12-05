@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "pyjwt[crypto]>=2.15.1",
+    "redis>=8.2.0",
     "sqlalchemy[asyncio]>=2.1.10",
     "uvicorn[standard]>=0.55.0",
 ]
@@ -31,12 +32,12 @@ asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
 
 [tool.ruff]
-line-length = 110
+line-length = 120
 target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
-ignore = ["S101"]
+ignore = ["S101", "RUF001", "RUF002", "RUF003", "B008"]
 
 [tool.mypy]
 strict = true
@@ -49,3 +50,7 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "ASYNC221", "RUF059"]
+"src/acf/api/common.py" = ["UP046"]

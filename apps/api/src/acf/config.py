@@ -1,0 +1,47 @@
+"""Typed application configuration. Every value comes from the environment (prefix ACF_)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="ACF_", env_file=".env", extra="ignore")
+
+    environment: Literal["development", "test", "staging", "production"] = "development"
+    brand_name: str = "Agentic Cloud Factory"
+    public_base_url: str = "http://localhost:3000"
+
+    # The API connects with a role that is subject to row-level security.
+    database_url: str = "postgresql+asyncpg://acf_app:acf_app_dev@127.0.0.1:55450/acf"
+    # Owner role, used only by migrations.
+    migration_database_url: str = "postgresql+asyncpg://acf_owner:acf_owner_dev@127.0.0.1:55450/acf"
+    redis_url: str = "redis://127.0.0.1:56390/0"
+
+    auth_mode: Literal["dev", "workos"] = "dev"
+    dev_token_secret: SecretStr = SecretStr("dev-only-not-a-secret-change-me-32bytes!")
+    access_token_ttl_seconds: int = 3600
+    workos_client_id: str | None = None
+    workos_issuer: str = "https://api.workos.com"
+
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    rate_limit_per_minute: int = 600
+    log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _safe_production(self) -> Settings:
+        if self.environment in ("staging", "production"):
+            if self.auth_mode == "dev":
+                raise ValueError("ACF_AUTH_MODE=dev is forbidden outside development/test")
+            if not self.workos_client_id:
+                raise ValueError("ACF_WORKOS_CLIENT_ID is required when auth_mode=workos")
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
