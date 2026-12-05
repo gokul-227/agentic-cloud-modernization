@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,6 +27,10 @@ from acf.domains.review.models import AREAS, Finding, ProductSource, Review
 log = logging.getLogger(__name__)
 WEIGHT = {"critical": 25, "high": 10, "medium": 4, "low": 1, "info": 0}
 _tasks: set[asyncio.Task[None]] = set()
+# Other domains (e.g. Slack notifications) subscribe to "review completed" here instead of the
+# engine importing them. A failing listener is logged and never affects the review.
+CompletionListener = Callable[[uuid.UUID, uuid.UUID], Awaitable[None]]
+completion_listeners: list[CompletionListener] = []
 
 
 def blob_path(settings: Settings, org_id: uuid.UUID, key: str) -> Path:
@@ -55,10 +60,21 @@ async def _set(org: uuid.UUID, review_id: uuid.UUID, **values: object) -> None:
 async def run_review(org_id: uuid.UUID, review_id: uuid.UUID) -> None:
     settings = get_settings()
     try:
-        await _run(settings, org_id, review_id)
+        completed = await _run(settings, org_id, review_id)
     except Exception as exc:
         log.exception("review %s failed", review_id)
         await _set(org_id, review_id, status="failed", error=str(exc)[:500], finished_at=datetime.now(UTC))
+        return
+    if completed:
+        await notify_completed(org_id, review_id)
+
+
+async def notify_completed(org_id: uuid.UUID, review_id: uuid.UUID) -> None:
+    for listener in list(completion_listeners):
+        try:
+            await listener(org_id, review_id)
+        except Exception:
+            log.exception("review completion listener failed for review %s", review_id)
 
 
 async def _wait_committed(org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
@@ -71,10 +87,10 @@ async def _wait_committed(org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
     return False
 
 
-async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> None:
+async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
     if not await _wait_committed(org_id, review_id):
         log.warning("review %s was never committed; abandoning", review_id)
-        return
+        return False
     await _set(org_id, review_id, status="running", stage="loading sources", started_at=datetime.now(UTC))
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org_id, user=None, principal="system:review")
@@ -180,6 +196,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> N
                 finished_at=datetime.now(UTC),
             )
         )
+    return True
 
 
 def schedule(org_id: uuid.UUID, review_id: uuid.UUID) -> None:

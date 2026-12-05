@@ -108,16 +108,18 @@ def verify_signature(settings: Settings, body: bytes, signature: str | None) -> 
     return hmac.compare_digest(expected, signature.removeprefix("sha256="))
 
 
-def sign_state(settings: Settings, org_id: str, user_id: str) -> str:
+def sign_state(settings: Settings, org_id: str, user_id: str, audience: str = "github-install") -> str:
+    """Signed, short-lived install state carrying org and user. `audience` separates providers so a
+    state minted for one connector cannot be replayed on another's callback."""
     return jwt.encode(
-        {"org": org_id, "sub": user_id, "exp": int(time.time()) + 900, "aud": "github-install"},
+        {"org": org_id, "sub": user_id, "exp": int(time.time()) + 900, "aud": audience},
         settings.state_secret.get_secret_value(),
         algorithm="HS256",
     )
 
 
-def read_state(settings: Settings, state: str) -> dict[str, Any]:
-    return jwt.decode(state, settings.state_secret.get_secret_value(), algorithms=["HS256"], audience="github-install")
+def read_state(settings: Settings, state: str, audience: str = "github-install") -> dict[str, Any]:
+    return jwt.decode(state, settings.state_secret.get_secret_value(), algorithms=["HS256"], audience=audience)
 
 
 def manifest(settings: Settings, name: str) -> dict[str, Any]:

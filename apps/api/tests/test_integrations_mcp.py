@@ -24,7 +24,7 @@ async def test_catalogue_is_honest(client, make_user):
     by = {c["key"]: c for c in cat}
     assert by["mcp"]["status"] == "available" and by["upload"]["status"] == "available"
     assert by["github"]["status"] == "needs_platform_setup"  # no GitHub App configured in tests
-    assert by["slack"]["status"] == "planned"
+    assert by["slack"]["status"] == "needs_platform_setup"  # no Slack app configured in tests
     assert (await client.get("/api/v1/integrations", headers=u.h())).json() == []
 
 
