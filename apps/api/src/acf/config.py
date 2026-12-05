@@ -42,6 +42,15 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 50_000_000
     osv_enabled: bool = True
 
+    # GitHub App (registered once by the platform owner; see docs/integrations/github-app.md)
+    public_api_url: str = "http://127.0.0.1:8000"
+    github_app_id: str | None = None
+    github_app_slug: str | None = None
+    github_private_key: SecretStr | None = None
+    github_webhook_secret: SecretStr | None = None
+    github_api_url: str = "https://api.github.com"
+    state_secret: SecretStr = SecretStr("dev-only-state-secret-change-me-32-bytes")
+
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
     rate_limit_per_minute: int = 600
     log_level: str = "INFO"

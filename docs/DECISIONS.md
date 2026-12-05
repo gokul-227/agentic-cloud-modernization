@@ -41,3 +41,6 @@ Next.js 16 + React 19 + TypeScript + Tailwind 4 + shadcn/ui + TanStack Query + R
 From `ARCHITECTURE_REVIEW.md` §20. None conflicts with D-1…D-9.
 - Adopted in Phase 1: composite tenant foreign keys + `UNIQUE (organization_id, id)` (1.1); transaction-local tenant settings only, tested (1.3); NULL-safe `acf.current_org()` used by every policy (1.4); `users` RLS limited to self and co-members (1.5); separate Postgres for ACF on the VM (1.11, R-F); static client-rendered web app, no SSR container (12.2, R-D); Redis optional, rate limiter fails open (12.3, R-E).
 - Scheduled: Credential Broker + OIDC workload issuer (R-A, Phase 2); Runner Gateway with Actions OIDC (R-B, Phase 7); transactional outbox and policy decision point (Phase 6); BYO LLM keys per org (R-G, Phase 6); Step Functions adapter deferred, Postgres engine on AWS too (R-C).
+
+## D-11 Product name, domain and bot identity — Pending owner
+The owner has not chosen the final product name or bought a domain (2026-12-06). Impact: GitHub App and Slack app registration, public webhook URL, and deployment hostname wait for this. Mitigation: brand name, public URLs and app slug are configuration (`ACF_BRAND_NAME`, `ACF_PUBLIC_BASE_URL`, `ACF_PUBLIC_API_URL`, `ACF_GITHUB_APP_SLUG`), so renaming needs no code change. Connectors are built and tested against documented APIs meanwhile and marked unverified.

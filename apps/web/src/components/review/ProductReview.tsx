@@ -5,9 +5,9 @@ import { FileText, GitBranch, Trash2, Upload } from "lucide-react";
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { Badge, Button, Card, Empty, ErrorNotice, Field, Input, Loading, Select, fmtDate } from "@/components/ui";
-import { api, uploadArchive, type Page, type Review, type Source } from "@/lib/api";
+import { api, uploadArchive, type Integration, type Page, type Review, type Source } from "@/lib/api";
 
-const KIND_ICON = { requirements: FileText, archive: Upload, git: GitBranch };
+const KIND_ICON = { requirements: FileText, archive: Upload, git: GitBranch, github: GitBranch };
 
 export function statusTone(s: Review["status"]) {
   return s === "completed" ? "green" : s === "failed" ? "red" : "amber";
@@ -27,7 +27,24 @@ export function ProductReview({ projectId }: { projectId: string }) {
   });
   const refresh = () => qc.invalidateQueries({ queryKey: ["sources", projectId] });
 
-  const [tab, setTab] = useState<"requirements" | "git" | "archive">("requirements");
+  const [tab, setTab] = useState<"requirements" | "github" | "git" | "archive">("requirements");
+  const githubs = useQuery({
+    queryKey: ["integrations"],
+    queryFn: () => api<Integration[]>("/api/v1/integrations"),
+    select: (d) => d.filter((i) => i.provider === "github" && i.status === "active"),
+  });
+  const [ghInt, setGhInt] = useState("");
+  const [ghRepo, setGhRepo] = useState("");
+  const ghId = ghInt || githubs.data?.[0]?.id || "";
+  const ghRepos = useQuery({
+    queryKey: ["gh-repos", ghId],
+    queryFn: () => api<{ full_name: string; private: boolean }[]>(`/api/v1/integrations/${ghId}/repositories`),
+    enabled: tab === "github" && !!ghId,
+  });
+  const addGh = useMutation({
+    mutationFn: () => api<Source>(`/api/v1/projects/${projectId}/sources/github`, { body: { integration_id: ghId, repository: ghRepo } }),
+    onSuccess: refresh,
+  });
   const [req, setReq] = useState({ name: "Product requirements", content: "" });
   const [url, setUrl] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -68,9 +85,9 @@ export function ProductReview({ projectId }: { projectId: string }) {
           Add anything you have: an idea or requirements document, a public repository, or a zip of your code. Code is read, never executed.
         </p>
         <div className="mb-4 flex gap-2">
-          {(["requirements", "git", "archive"] as const).map((t) => (
+          {(["requirements", "github", "git", "archive"] as const).map((t) => (
             <Button key={t} variant={tab === t ? "primary" : "secondary"} onClick={() => setTab(t)} type="button">
-              {t === "requirements" ? "Requirements / idea" : t === "git" ? "Public GitHub repo" : "Upload code (.zip)"}
+              {t === "requirements" ? "Requirements / idea" : t === "github" ? "Your GitHub repos" : t === "git" ? "Public GitHub repo" : "Upload code (.zip)"}
             </Button>
           ))}
         </div>
@@ -92,6 +109,31 @@ export function ProductReview({ projectId }: { projectId: string }) {
             <ErrorNotice error={addReq.error} />
             <Button type="submit" loading={addReq.isPending}>Add requirements</Button>
           </form>
+        )}
+        {tab === "github" && (
+          !githubs.data?.length ? (
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              Connect GitHub in the <Link className="text-brand-600 hover:underline" href="/app/integrations/">Integrations hub</Link> to review private repositories.
+            </p>
+          ) : (
+            <form className="space-y-3" onSubmit={(e) => (e.preventDefault(), addGh.mutate())}>
+              {githubs.data.length > 1 && (
+                <Field label="GitHub account">
+                  <Select value={ghId} onChange={(e) => setGhInt(e.target.value)}>
+                    {githubs.data.map((g) => <option key={g.id} value={g.id}>{g.display_name}</option>)}
+                  </Select>
+                </Field>
+              )}
+              <Field label="Repository">
+                <Select required value={ghRepo} onChange={(e) => setGhRepo(e.target.value)}>
+                  <option value="">{ghRepos.isLoading ? "Loading…" : "Choose a repository"}</option>
+                  {ghRepos.data?.map((r) => <option key={r.full_name} value={r.full_name}>{r.full_name}{r.private ? " (private)" : ""}</option>)}
+                </Select>
+              </Field>
+              <ErrorNotice error={ghRepos.error ?? addGh.error} />
+              <Button type="submit" loading={addGh.isPending}>Import snapshot</Button>
+            </form>
+          )
         )}
         {tab === "git" && (
           <form className="space-y-3" onSubmit={(e) => (e.preventDefault(), addGit.mutate())}>

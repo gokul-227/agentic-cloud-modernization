@@ -126,7 +126,7 @@ export const AREA_LABEL: Record<Area, string> = {
 export type Source = {
   id: string;
   project_id: string;
-  kind: "requirements" | "archive" | "git";
+  kind: "requirements" | "archive" | "git" | "github";
   name: string;
   origin_url: string | null;
   size_bytes: number;

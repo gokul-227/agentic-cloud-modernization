@@ -16,7 +16,7 @@ class Integration(TimestampMixin, Base):
     __tablename__ = "integrations"
     __table_args__ = (
         UniqueConstraint("organization_id", "id", name="uq_integrations_org_id"),
-        UniqueConstraint("organization_id", "provider", "external_id", name="uq_integrations_external"),
+        UniqueConstraint("provider", "external_id", name="uq_integrations_provider_external"),
     )
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), index=True
