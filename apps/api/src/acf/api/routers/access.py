@@ -16,6 +16,7 @@ from acf.api.deps import IdentityDep, OrgDep, SessionDep, _bind
 from acf.auth import generate_api_key, hash_secret
 from acf.domains.audit.service import Actor, record
 from acf.domains.identity.models import ApiKey, User
+from acf.domains.integrations import slack_links
 from acf.domains.tenancy.models import Invitation, Membership, Role
 from acf.errors import Conflict, Forbidden, NotFound, ProblemError
 from acf.rbac import ALL, BUILTIN_ROLES, P, can_grant, role_permissions
@@ -179,6 +180,10 @@ async def remove_member(user_id: uuid.UUID, ctx: OrgDep) -> None:
     if m.role_key == "org_owner" and await _owner_count(ctx) <= 1:
         raise Conflict("An organization must keep at least one owner")
     await ctx.session.delete(m)
+    # A removed member must not keep acting through Slack: drop their Slack links in this org.
+    await slack_links.remove_user_links(
+        ctx.session, org_id=ctx.org_id, user_id=user_id, actor=ctx.actor, ip=ctx.ip, reason="member_removed"
+    )
     await record(
         ctx.session,
         org_id=ctx.org_id,

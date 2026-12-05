@@ -123,13 +123,40 @@ async def test_read_only_link_and_removed_member(client, make_user, slack_app): 
     links = await client.get("/api/v1/integrations/slack/links", headers=owner.h())
     assert links.status_code == 200 and [x["slack_user_id"] for x in links.json()] == ["U2"]
     viewer_id = links.json()[0]["user_id"]
+    # The full link list is for integration managers only.
+    denied = await client.get("/api/v1/integrations/slack/links", headers=viewer.h())
+    assert denied.status_code == 403 and denied.json()["permission"] == "integration:manage"
     assert (await client.delete(f"/api/v1/members/{viewer_id}", headers=owner.h())).status_code == 204
+    # Removing the member deleted their Slack link in this org (audited).
+    assert (await client.get("/api/v1/integrations/slack/links", headers=owner.h())).json() == []
+    events = (await client.get("/api/v1/audit-events", headers=owner.h())).json()["items"]
+    unlinked = [e for e in events if e["action"] == "slack.user_unlinked"]
+    assert unlinked and unlinked[0]["details"]["reason"] == "member_removed"
 
     n = len(slack_app.posted)
     await say(client, "<@UBOT> status shop", user="U2", team="T0LNKD")
     dm, public = slack_app.posted[n], slack_app.posted[n + 1]
-    assert dm["channel"] == "U2" and "no longer a member" in dm["text"] and "link-slack" in dm["text"]
-    assert "re-link" in public["text"] and "review" not in public["text"]
+    assert dm["channel"] == "U2" and "link-slack" in dm["text"] and "token=" in dm["text"]
+    assert "Link your Slack account first" in public["text"] and "review" not in public["text"]
+
+
+async def test_relink_moves_identity_to_new_account(client, make_user, slack_app):  # noqa: F811
+    owner, dev = await make_user("slr"), await make_user("sls")
+    await setup_project(owner)
+    await connect(client, owner, "code-T0LNKF")
+    await _invite(client, owner, dev, "developer")
+    await link_user(client, owner, slack_app, slack_user="U5", team="T0LNKF")
+    first = (await client.get("/api/v1/integrations/slack/links", headers=owner.h())).json()
+    # The same Slack user proves control again (fresh bot-issued token) while signed in as another member.
+    token = sl.sign_link_token(get_settings(), owner.org, first[0]["integration_id"], "U5")
+    r = await client.post("/api/v1/integrations/slack/link", headers=dev.h(), json={"token": token})
+    assert r.status_code == 200, r.text
+    links = (await client.get("/api/v1/integrations/slack/links", headers=owner.h())).json()
+    assert len(links) == 1 and links[0]["user_id"] != first[0]["user_id"]
+    assert (await client.get("/api/v1/integrations/slack/link", headers=owner.h())).json() == []
+    events = (await client.get("/api/v1/audit-events", headers=owner.h())).json()["items"]
+    moved = [e for e in events if e["action"] == "slack.user_linked" and "previous_user_id" in e["details"]]
+    assert len(moved) == 1
 
 
 async def test_links_are_tenant_isolated(client, make_user, slack_app, app_db):  # noqa: F811

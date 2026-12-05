@@ -348,8 +348,8 @@ async def unlink_slack_user(ctx: OrgDep) -> None:
 
 @router.get("/api/v1/integrations/slack/links", response_model=list[SlackUserLinkOut])
 async def list_slack_links(ctx: OrgDep) -> list[SlackUserLinkOut]:
-    """All Slack links of the organization (admins)."""
-    ctx.require(P.INTEGRATION_READ)
+    """All Slack links of the organization (integration managers only: it maps people to Slack ids)."""
+    ctx.require(P.INTEGRATION_MANAGE)
     rows = (await ctx.session.execute(select(SlackUserLink).order_by(SlackUserLink.created_at))).scalars()
     names = await _workspace_names(ctx)
     return [_link_out(r, names) for r in rows]
