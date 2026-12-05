@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import httpx
 import jwt
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Path, Query, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
@@ -86,47 +86,56 @@ async def install_callback(
         return fail("not_a_member")
     try:
         bundle = await trackers.exchange_code(settings, provider, code)
-        acct = await trackers.account(provider, bundle["access_token"])
+        accts = await trackers.accounts(provider, bundle["access_token"])
     except trackers.TrackerError:
         return fail(f"{provider}_rejected")
     except httpx.HTTPError:
         return fail(f"{provider}_unreachable")
+    # One Integration per account (Jira: per site). All rows of one consent share the grant: each
+    # holds its own sealed copy, tagged with the same grant_id so a refresh updates every copy.
+    grant_id = uuid.uuid4().hex
     sealed = secrets_box.seal(settings, bundle)
-    existing = (
-        await session.execute(
-            select(Integration).where(Integration.provider == provider, Integration.external_id == acct.external_id)
-        )
-    ).scalar_one_or_none()
-    if existing is not None:  # reconnect: replace the grant
-        existing.credential_ref, existing.status, existing.display_name = sealed, "active", acct.display_name
-        existing.config = {**(existing.config or {}), **acct.config}
-        action = "integration.reconnected"
-    else:
-        try:
-            async with session.begin_nested():
-                session.add(
-                    Integration(
-                        organization_id=org,
-                        provider=provider,
-                        external_id=acct.external_id,
-                        display_name=acct.display_name,
-                        status="active",
-                        config=acct.config,
-                        credential_ref=sealed,
-                        installed_by=user,
+    connected = 0
+    for acct in accts:
+        existing = (
+            await session.execute(
+                select(Integration).where(Integration.provider == provider, Integration.external_id == acct.external_id)
+            )
+        ).scalar_one_or_none()
+        config = {**acct.config, "grant_id": grant_id}
+        if existing is not None:  # reconnect: replace the grant
+            existing.credential_ref, existing.status, existing.display_name = sealed, "active", acct.display_name
+            existing.config = {**(existing.config or {}), **config}
+            action = "integration.reconnected"
+        else:
+            try:
+                async with session.begin_nested():
+                    session.add(
+                        Integration(
+                            organization_id=org,
+                            provider=provider,
+                            external_id=acct.external_id,
+                            display_name=acct.display_name,
+                            status="active",
+                            config=config,
+                            credential_ref=sealed,
+                            installed_by=user,
+                        )
                     )
-                )
-        except IntegrityError:
-            return fail("already_connected")  # one site / workspace belongs to one organization
-        action = "integration.connected"
-    await record(
-        session,
-        org_id=org,
-        actor=Actor("user", str(user)),
-        action=action,
-        resource_type="integration",
-        details={"provider": provider, "account": acct.display_name},
-    )
+            except IntegrityError:
+                continue  # one site / workspace belongs to one organization: skip it, keep the others
+            action = "integration.connected"
+        connected += 1
+        await record(
+            session,
+            org_id=org,
+            actor=Actor("user", str(user)),
+            action=action,
+            resource_type="integration",
+            details={"provider": provider, "account": acct.display_name, "external_id": acct.external_id},
+        )
+    if not connected:
+        return fail("already_connected")
     return RedirectResponse(f"{web}?connected={provider}", status_code=303)
 
 
@@ -141,14 +150,24 @@ async def _tracker_integration(ctx: OrgDep, integration_id: uuid.UUID) -> Integr
 
 async def _persist_refresh(settings: Settings, i: Integration, org: uuid.UUID) -> dict[str, Any]:
     """Refresh in its own committed transaction: Atlassian rotates refresh tokens, so the new token
-    must survive even if the caller's request later fails. The row lock serialises concurrent refreshes."""
+    must survive even if the caller's request later fails. Every row sharing the grant (one per Jira
+    site) is locked in id order, refreshed once and re-sealed together, so no copy keeps a dead token."""
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org, user=None, principal=f"system:{i.provider}")
-        row = (await s.execute(select(Integration).where(Integration.id == i.id).with_for_update())).scalar_one()
+        grant_id = (i.config or {}).get("grant_id")
+        q = select(Integration).where(Integration.provider == i.provider)
+        q = q.where(Integration.config["grant_id"].astext == grant_id) if grant_id else q.where(Integration.id == i.id)
+        rows = list((await s.execute(q.order_by(Integration.id).with_for_update())).scalars())
+        row = next((r for r in rows if r.id == i.id), None)
+        if row is None:  # the grant was replaced by a reconnect in the meantime
+            row = (await s.execute(select(Integration).where(Integration.id == i.id).with_for_update())).scalar_one()
+            rows = [row]
         bundle = secrets_box.open_sealed(settings, row.credential_ref)
         if trackers.needs_refresh(bundle):  # another request may have refreshed while we waited
             bundle = await trackers.refresh(settings, i.provider, bundle)  # type: ignore[arg-type]
-            row.credential_ref = secrets_box.seal(settings, bundle)
+            sealed_new = secrets_box.seal(settings, bundle)
+            for r in rows:
+                r.credential_ref = sealed_new
         sealed = row.credential_ref
     i.credential_ref = sealed
     return bundle
@@ -184,9 +203,41 @@ async def list_targets(integration_id: uuid.UUID, ctx: OrgDep, settings: Setting
         raise ProblemError(502, f"{i.provider}_error", f"{i.provider.title()} request failed") from exc
 
 
+PROJECT_KEY = r"^[A-Z][A-Z0-9_]{0,49}$"
+
+
+@router.get("/api/v1/integrations/{integration_id}/targets/{project_key}/issue-types")
+async def list_issue_types(
+    integration_id: uuid.UUID,
+    ctx: OrgDep,
+    settings: SettingsDep,
+    project_key: str = Path(pattern=PROJECT_KEY),
+) -> list[dict[str, str]]:
+    """Issue types the Jira project accepts, for the ticket form (Jira only)."""
+    ctx.require(P.INTEGRATION_READ)
+    i = await _tracker_integration(ctx, integration_id)
+    if i.provider != "jira":
+        raise ProblemError(422, "not_supported", "Issue types exist only for Jira")
+    _require_configured(settings, "jira")
+    token = await _access_token(ctx, settings, i)
+    return await _jira_issue_types(token, i, project_key)
+
+
+async def _jira_issue_types(token: str, i: Integration, project_key: str) -> list[dict[str, str]]:
+    try:
+        return await trackers.issue_types(token, i.external_id, project_key)
+    except trackers.ReauthRequired as exc:
+        raise ProblemError(409, "reauth_required", "Reconnect this integration", str(exc)) from exc
+    except trackers.TrackerError as exc:
+        raise ProblemError(502, "jira_error", "Jira request failed", str(exc)) from exc
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        raise ProblemError(502, "jira_error", "Jira request failed") from exc
+
+
 class TicketIn(BaseModel):
     integration_id: uuid.UUID
-    project_key: str | None = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]{0,49}$")
+    project_key: str | None = Field(default=None, pattern=PROJECT_KEY)
+    issue_type: str | None = Field(default=None, min_length=1, max_length=100)
     team_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,64}$")
 
 
@@ -256,6 +307,17 @@ async def create_ticket(
         return TicketOut.model_validate(existing)
     _require_configured(settings, i.provider)  # type: ignore[arg-type]
     token = await _access_token(ctx, settings, i)
+    issue_type: dict[str, str] | None = None
+    if i.provider == "jira":
+        available = await _jira_issue_types(token, i, target)
+        try:
+            issue_type = trackers.pick_issue_type(available, body.issue_type)
+        except ValueError as exc:
+            raise ProblemError(
+                422, "unknown_issue_type", "Unknown issue type", f"{target} has no issue type {body.issue_type!r}"
+            ) from exc
+        except trackers.TrackerError as exc:
+            raise ProblemError(502, "jira_error", "Ticket was not created", str(exc)) from exc
     content = trackers.TicketContent(
         title=f.title,
         severity=f.severity,
@@ -273,6 +335,7 @@ async def create_ticket(
             i.config or {},
             target,
             content,
+            issue_type["id"] if issue_type else None,
         )
     except trackers.ReauthRequired as exc:
         raise ProblemError(409, "reauth_required", "Reconnect this integration", str(exc)) from exc
@@ -300,7 +363,13 @@ async def create_ticket(
         action="finding.ticket_created",
         resource_type="finding",
         resource_id=f.id,
-        details={"provider": i.provider, "integration_id": str(i.id), "target": target, "key": t.external_key},
+        details={
+            "provider": i.provider,
+            "integration_id": str(i.id),
+            "target": target,
+            "key": t.external_key,
+            **({"issue_type": issue_type["name"]} if issue_type else {}),
+        },
         ip_address=ctx.ip,
     )
     response.status_code = 201

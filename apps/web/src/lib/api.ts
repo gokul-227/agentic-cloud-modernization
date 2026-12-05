@@ -225,6 +225,13 @@ export const TRACKERS = ["jira", "linear"] as const;
 export type Tracker = (typeof TRACKERS)[number];
 export const isTracker = (p: string): p is Tracker => (TRACKERS as readonly string[]).includes(p);
 export type TrackerTarget = { id: string; key: string; name: string };
+export type JiraIssueType = { id: string; name: string };
+
+/** The issue type the server picks when none is chosen: Task, else Bug, else the first one. */
+export function defaultIssueType(types: JiraIssueType[]): JiraIssueType | undefined {
+  const byName = (n: string) => types.find((t) => t.name.toLowerCase() === n);
+  return byName("task") ?? byName("bug") ?? types[0];
+}
 export type FindingTicket = {
   id: string;
   finding_id: string;
@@ -237,9 +244,9 @@ export type FindingTicket = {
   created: boolean;
 };
 
-/** Request body for POST /findings/{id}/ticket: Jira takes a project key, Linear a team id. */
-export function ticketRequest(provider: Tracker, integrationId: string, target: string) {
+/** Request body for POST /findings/{id}/ticket: Jira takes a project key (and optional issue type), Linear a team id. */
+export function ticketRequest(provider: Tracker, integrationId: string, target: string, issueType?: string) {
   return provider === "jira"
-    ? { integration_id: integrationId, project_key: target }
+    ? { integration_id: integrationId, project_key: target, ...(issueType ? { issue_type: issueType } : {}) }
     : { integration_id: integrationId, team_id: target };
 }

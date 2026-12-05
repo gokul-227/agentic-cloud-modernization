@@ -26,6 +26,12 @@ class Fake:
         self.calls: list[tuple[str, str, object]] = []
         self.issue_seq = 0
         self.site = {**SITE, "id": f"cloud-{uuid.uuid4().hex[:8]}"}
+        self.sites = [self.site]
+        self.issue_types: list[dict] = [
+            {"id": "10001", "name": "Task", "subtask": False},
+            {"id": "10002", "name": "Bug", "subtask": False},
+            {"id": "10003", "name": "Sub-task", "subtask": True},
+        ]
         self.lin_org = f"lin-org-{uuid.uuid4().hex[:8]}"
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -52,10 +58,19 @@ class Fake:
             if not auth.startswith("Bearer jira-at-"):
                 return httpx.Response(401, json={})
             if path == "/oauth/token/accessible-resources":
-                return httpx.Response(200, json=[self.site])
-            if path == f"/ex/jira/{self.site['id']}/rest/api/3/project/search":
+                return httpx.Response(200, json=self.sites)
+            site_paths = {f"/ex/jira/{x['id']}/rest/api/3" for x in self.sites}
+            base, _, rest = path.partition("/rest/api/3")
+            if base + "/rest/api/3" not in site_paths:
+                return httpx.Response(404, json={})
+            if rest == "/project/search":
                 return httpx.Response(200, json={"values": [{"key": "SHOP", "name": "Shop"}], "isLast": True})
-            if path == f"/ex/jira/{self.site['id']}/rest/api/3/issue" and req.method == "POST":
+            if rest == "/issue/createmeta/SHOP/issuetypes":
+                n = len(self.issue_types)
+                return httpx.Response(200, json={"issueTypes": self.issue_types, "startAt": 0, "total": n})
+            if rest.startswith("/issue/createmeta/"):
+                return httpx.Response(404, json={"errorMessages": ["No project"]})
+            if rest == "/issue" and req.method == "POST":
                 self.issue_seq += 1
                 return httpx.Response(201, json={"id": "1000", "key": f"SHOP-{self.issue_seq}", "self": "x"})
         if host == "api.linear.app" and path == "/oauth/token":
@@ -197,7 +212,7 @@ async def test_jira_install_encrypts_tokens_and_creates_ticket_once(client, make
     (payload,) = fake.issue_posts()
     fields = payload["fields"]  # type: ignore[index]
     assert fields["project"] == {"key": "SHOP"} and fields["summary"] == f["title"]
-    assert fields["issuetype"] == {"name": "Task"}
+    assert fields["issuetype"] == {"id": "10001"}  # Task by default
     assert f"severity-{f['severity']}" in fields["labels"] and "acf-finding" in fields["labels"]
     doc = json.dumps(fields["description"])
     assert fields["description"]["type"] == "doc" and fields["description"]["version"] == 1
@@ -330,3 +345,84 @@ async def test_state_is_bound_to_provider(client, make_user, fake):
     assert "error=invalid_state" in r.headers["location"]
     denied = await client.get(f"/api/v1/integrations/linear/callback?error=access_denied&state={state}")
     assert "error=access_denied" in denied.headers["location"]
+
+
+async def test_jira_one_integration_per_site_sharing_one_grant(client, make_user, fake, owner_db):
+    u = await make_user("jms")
+    await u.create_org()
+    site2 = {"id": f"cloud-{uuid.uuid4().hex[:8]}", "name": "acme-eu", "url": "https://acme-eu.atlassian.net"}
+    fake.sites = [fake.site, site2]
+    await connect(client, u, "jira", code="expiring")
+    rows = [i for i in (await client.get("/api/v1/integrations", headers=u.h())).json() if i["provider"] == "jira"]
+    assert sorted(i["external_id"] for i in rows) == sorted([fake.site["id"], site2["id"]])
+    db = await owner_db.fetch(
+        "SELECT id, credential_ref, config->>'grant_id' AS g FROM integrations WHERE organization_id = $1",
+        uuid.UUID(u.org),
+    )
+    assert len(db) == 2 and db[0]["g"] and db[0]["g"] == db[1]["g"]
+    audit = (await client.get("/api/v1/audit-events", headers=u.h())).json()["items"]
+    assert len([e for e in audit if e["action"] == "integration.connected"]) == 2
+
+    # Refreshing through one site rotates the shared grant for every site.
+    eu = next(i for i in rows if i["external_id"] == site2["id"])
+    assert (await client.get(f"/api/v1/integrations/{eu['id']}/targets", headers=u.h())).status_code == 200
+    s = get_settings()
+    for r in await owner_db.fetch(
+        "SELECT credential_ref FROM integrations WHERE organization_id = $1", uuid.UUID(u.org)
+    ):
+        assert secrets_box.open_sealed(s, r["credential_ref"])["refresh_token"] == "jira-rt-2"
+    us = next(i for i in rows if i["external_id"] == fake.site["id"])
+    assert (await client.get(f"/api/v1/integrations/{us['id']}/targets", headers=u.h())).status_code == 200
+    refreshes = [b for h, p, b in fake.calls if p == "/oauth/token" and b["grant_type"] == "refresh_token"]
+    assert len(refreshes) == 1  # the second site did not reuse the rotated-out refresh token
+
+    # Reconnecting does not duplicate sites.
+    await connect(client, u, "jira")
+    rows2 = [i for i in (await client.get("/api/v1/integrations", headers=u.h())).json() if i["provider"] == "jira"]
+    assert len(rows2) == 2
+
+
+async def test_jira_issue_types_and_selection(client, make_user, fake):
+    u = await make_user("jit")
+    _, findings = await reviewed(client, u)
+    integ = await connect(client, u, "jira")
+    base = f"/api/v1/integrations/{integ['id']}/targets"
+    types = (await client.get(f"{base}/SHOP/issue-types", headers=u.h())).json()
+    assert types == [{"id": "10001", "name": "Task"}, {"id": "10002", "name": "Bug"}]  # no sub-tasks
+    assert (await client.get(f"{base}/nope/issue-types", headers=u.h())).status_code == 422
+    missing = await client.get(f"{base}/GONE/issue-types", headers=u.h())
+    assert missing.status_code == 502 and "GONE" in missing.json()["detail"]
+
+    def body(**extra):
+        return {"integration_id": integ["id"], "project_key": "SHOP", **extra}
+
+    bad = await client.post(f"/api/v1/findings/{findings[0]['id']}/ticket", headers=u.h(), json=body(issue_type="Epic"))
+    assert bad.status_code == 422 and bad.json()["code"] == "unknown_issue_type"
+    assert fake.issue_posts() == []
+    ok = await client.post(f"/api/v1/findings/{findings[0]['id']}/ticket", headers=u.h(), json=body(issue_type="bug"))
+    assert ok.status_code == 201, ok.text
+    assert fake.issue_posts()[-1]["fields"]["issuetype"] == {"id": "10002"}  # type: ignore[index]
+
+    fake.issue_types = fake.issue_types[1:]  # no Task: fall back to Bug
+    r = await client.post(f"/api/v1/findings/{findings[1]['id']}/ticket", headers=u.h(), json=body())
+    assert r.status_code == 201 and fake.issue_posts()[-1]["fields"]["issuetype"] == {"id": "10002"}  # type: ignore[index]
+    fake.issue_types = [{"id": "10009", "name": "Story", "subtask": False}]  # neither: first available
+    r = await client.post(f"/api/v1/findings/{findings[2]['id']}/ticket", headers=u.h(), json=body())
+    assert r.status_code == 201 and fake.issue_posts()[-1]["fields"]["issuetype"] == {"id": "10009"}  # type: ignore[index]
+    audit = (await client.get("/api/v1/audit-events", headers=u.h())).json()["items"]
+    assert {e["details"].get("issue_type") for e in audit if e["action"] == "finding.ticket_created"} == {
+        "Bug",
+        "Story",
+    }
+
+
+def test_pick_issue_type_rules():
+    task, bug, story = {"id": "1", "name": "Task"}, {"id": "2", "name": "Bug"}, {"id": "3", "name": "Story"}
+    assert trackers.pick_issue_type([story, bug, task], None) == task
+    assert trackers.pick_issue_type([story, bug], None) == bug
+    assert trackers.pick_issue_type([story], None) == story
+    assert trackers.pick_issue_type([story, task], "3") == story
+    with pytest.raises(ValueError):
+        trackers.pick_issue_type([task], "Epic")
+    with pytest.raises(trackers.TrackerError):
+        trackers.pick_issue_type([], None)

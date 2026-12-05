@@ -158,21 +158,26 @@ class Account:
     config: dict[str, Any]
 
 
-async def account(provider: Provider, token: str) -> Account:
+async def accounts(provider: Provider, token: str) -> list[Account]:
+    """Every account the grant reaches. Jira: one per accessible site (owner decision: one connection
+    per Jira site, all sharing the same OAuth grant). Linear: the workspace of the grant."""
     if provider == "jira":
         async with _client(token) as c:
             r = await c.get(JIRA_RESOURCES)
         r.raise_for_status()
-        sites = [s for s in r.json() if s.get("id")]
+        sites = [s for s in r.json() if isinstance(s, dict) and s.get("id")]
         if not sites:
             raise TrackerError("the Atlassian grant gives access to no Jira site")
-        s = sites[0]  # 3LO consent is per site; the first accessible site is the one just granted
-        return Account(str(s["id"]), str(s.get("name") or s.get("url") or s["id"]), {"site_url": s.get("url")})
+        seen: dict[str, Account] = {}
+        for s in sites:
+            sid = str(s["id"])
+            seen.setdefault(sid, Account(sid, str(s.get("name") or s.get("url") or sid), {"site_url": s.get("url")}))
+        return list(seen.values())
     data = await _graphql(token, "query { viewer { id name } organization { id name urlKey } }")
     org = data.get("organization") or {}
     if not org.get("id"):
         raise TrackerError("Linear did not return an organization")
-    return Account(str(org["id"]), str(org.get("name") or org["id"]), {"url_key": org.get("urlKey")})
+    return [Account(str(org["id"]), str(org.get("name") or org["id"]), {"url_key": org.get("urlKey")})]
 
 
 async def _graphql(token: str, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -209,6 +214,52 @@ async def targets(provider: Provider, token: str, external_id: str) -> list[dict
         return out
     data = await _graphql(token, "query { teams(first: 250) { nodes { id key name } } }")
     return [{"id": t["id"], "key": t.get("key", ""), "name": t.get("name", "")} for t in data["teams"]["nodes"]]
+
+
+async def issue_types(token: str, cloud_id: str, project_key: str) -> list[dict[str, str]]:
+    """Issue types a Jira project accepts for new issues (sub-tasks excluded: they need a parent)."""
+    out: list[dict[str, str]] = []
+    async with _client(token) as c:
+        for start in range(0, 500, 50):
+            r = await c.get(
+                JIRA_API.format(cloud_id=cloud_id) + f"/issue/createmeta/{project_key}/issuetypes",
+                params={"startAt": start, "maxResults": 50},
+            )
+            if r.status_code == 401:
+                raise ReauthRequired("jira rejected the access token")
+            if r.status_code == 404:
+                raise TrackerError(f"Jira project {project_key} was not found or is not visible")
+            r.raise_for_status()
+            page = r.json()
+            items = page.get("issueTypes", page.get("values")) or []
+            out += [
+                {"id": str(t["id"]), "name": str(t.get("name") or t["id"])}
+                for t in items
+                if t.get("id") and not t.get("subtask")
+            ]
+            total = page.get("total")
+            if not items or (isinstance(total, int) and start + len(items) >= total) or page.get("isLast", False):
+                break
+    return out
+
+
+DEFAULT_ISSUE_TYPES = ("Task", "Bug")
+
+
+def pick_issue_type(available: list[dict[str, str]], requested: str | None) -> dict[str, str]:
+    """The requested type (by name or id, case-insensitive), else Task, else Bug, else the first one."""
+    if not available:
+        raise TrackerError("the Jira project offers no issue type for new issues")
+    by_name = {t["name"].lower(): t for t in available}
+    if requested:
+        hit = by_name.get(requested.lower()) or next((t for t in available if t["id"] == requested), None)
+        if hit is None:
+            raise ValueError(requested)
+        return hit
+    for name in DEFAULT_ISSUE_TYPES:
+        if name.lower() in by_name:
+            return by_name[name.lower()]
+    return available[0]
 
 
 # ---- Ticket creation
@@ -289,14 +340,20 @@ def _label(s: str) -> str:
 
 
 async def create_ticket(
-    provider: Provider, token: str, external_id: str, config: dict[str, Any], target: str, t: TicketContent
+    provider: Provider,
+    token: str,
+    external_id: str,
+    config: dict[str, Any],
+    target: str,
+    t: TicketContent,
+    issue_type_id: str | None = None,
 ) -> Created:
     if provider == "jira":
         fields = {
             "project": {"key": target},
             "summary": t.title[:250],
             "description": adf(t),
-            "issuetype": {"name": "Task"},
+            "issuetype": {"id": issue_type_id} if issue_type_id else {"name": "Task"},
             "labels": ["acf-finding", _label(f"severity-{t.severity}"), _label(f"area-{t.area}")],
         }
         async with _client(token) as c:

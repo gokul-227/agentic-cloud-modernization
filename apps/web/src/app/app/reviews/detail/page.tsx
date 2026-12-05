@@ -6,21 +6,19 @@ import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Suspense, useMemo, useState } from "react";
 import { statusTone } from "@/components/review/ProductReview";
+import { TicketControl } from "@/components/review/TicketControl";
 import { Badge, Button, Card, Empty, ErrorNotice, Input, Loading, PageHeader, Select, fmtDate } from "@/components/ui";
 import {
   AREAS,
   AREA_LABEL,
   api,
   isTracker,
-  ticketRequest,
   type Area,
   type Finding,
   type FindingTicket,
   type Integration,
   type Project,
   type Review,
-  type Tracker,
-  type TrackerTarget,
 } from "@/lib/api";
 import { pullRequestOf, visibleAreas } from "@/lib/github";
 
@@ -28,68 +26,6 @@ const SEV_TONE = { critical: "red", high: "red", medium: "amber", low: "slate", 
 
 function scoreColor(v: number) {
   return v >= 80 ? "text-emerald-600" : v >= 50 ? "text-amber-600" : "text-red-600";
-}
-
-function TicketControl({ f, trackers, tickets }: { f: Finding; trackers: Integration[]; tickets: FindingTicket[] }) {
-  const qc = useQueryClient();
-  const [integrationId, setIntegrationId] = useState("");
-  const [target, setTarget] = useState("");
-  const integration = trackers.find((t) => t.id === integrationId);
-  const targets = useQuery({
-    queryKey: ["tracker-targets", integrationId],
-    queryFn: () => api<TrackerTarget[]>(`/api/v1/integrations/${integrationId}/targets`),
-    enabled: !!integration,
-    staleTime: 300_000,
-  });
-  const create = useMutation({
-    mutationFn: () =>
-      api<FindingTicket>(`/api/v1/findings/${f.id}/ticket`, {
-        method: "POST",
-        body: ticketRequest(integration!.provider as Tracker, integrationId, target),
-      }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["tickets", f.review_id] }),
-  });
-  const linked = new Set(tickets.map((t) => t.integration_id));
-  const available = trackers.filter((t) => !linked.has(t.id));
-  return (
-    <div className="space-y-2">
-      {tickets.map((t) => (
-        <p key={t.id} className="text-xs">
-          <span className="text-slate-500">{t.provider === "jira" ? "Jira" : "Linear"} ticket: </span>
-          <a className="text-brand-600 hover:underline" href={t.url} target="_blank" rel="noreferrer">{t.external_key}</a>
-        </p>
-      ))}
-      {available.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <Select
-            aria-label="Tracker"
-            value={integrationId}
-            onChange={(e) => {
-              setIntegrationId(e.target.value);
-              setTarget("");
-            }}
-          >
-            <option value="">Create ticket in…</option>
-            {available.map((t) => (
-              <option key={t.id} value={t.id}>{t.provider === "jira" ? "Jira" : "Linear"} · {t.display_name}</option>
-            ))}
-          </Select>
-          {integration && (
-            <Select aria-label={integration.provider === "jira" ? "Jira project" : "Linear team"} value={target} onChange={(e) => setTarget(e.target.value)}>
-              <option value="">{targets.isLoading ? "Loading…" : integration.provider === "jira" ? "Project" : "Team"}</option>
-              {targets.data?.map((t) => <option key={t.id} value={t.id}>{t.key ? `${t.key} — ${t.name}` : t.name}</option>)}
-            </Select>
-          )}
-          {integration && (
-            <Button variant="secondary" disabled={!target} loading={create.isPending} onClick={() => create.mutate()}>
-              Create ticket
-            </Button>
-          )}
-        </div>
-      )}
-      <ErrorNotice error={targets.error ?? create.error} />
-    </div>
-  );
 }
 
 function FindingCard({ f, trackers, tickets }: { f: Finding; trackers: Integration[]; tickets: FindingTicket[] }) {
