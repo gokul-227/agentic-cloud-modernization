@@ -106,6 +106,34 @@ async def _custom_roles(session: AsyncSession) -> dict[str, frozenset[str]]:
     return {k: frozenset(p) for k, p in rows}
 
 
+async def member_context(
+    session: AsyncSession, *, org_id: uuid.UUID, user_id: uuid.UUID, ip: str | None = None
+) -> OrgContext | None:
+    """The context a member of `org_id` acts with (membership role + custom roles; scoped roles are
+    resolved by `require_scoped`). None when the user is not a member or the organization is gone.
+    The tenant must already be bound on the session."""
+    membership = (
+        await session.execute(
+            select(Membership).where(Membership.organization_id == org_id, Membership.user_id == user_id)
+        )
+    ).scalar_one_or_none()
+    if membership is None:
+        return None
+    org = (await session.execute(select(Organization).where(Organization.id == org_id))).scalar_one_or_none()
+    if org is None or org.deleted_at is not None:
+        return None
+    custom = await _custom_roles(session)
+    return OrgContext(
+        session=session,
+        identity=Identity(kind="user", user_id=user_id),
+        org_id=org_id,
+        role_key=membership.role_key,
+        permissions=role_permissions(membership.role_key, custom),
+        ip=ip,
+        _custom_roles=custom,
+    )
+
+
 async def get_org_context(
     request: Request,
     session: SessionDep,
@@ -123,14 +151,15 @@ async def get_org_context(
             raise ProblemError(400, "organization_required", "X-Organization-Id header is required")
         org_id = x_organization_id
         await _bind(session, org=org_id, user=identity.user_id, principal=identity.principal)
-        membership = (
-            await session.execute(
-                select(Membership).where(Membership.organization_id == org_id, Membership.user_id == identity.user_id)
-            )
-        ).scalar_one_or_none()
-        if membership is None:
+        assert identity.user_id is not None
+        ctx = await member_context(
+            session, org_id=org_id, user_id=identity.user_id, ip=request.client.host if request.client else None
+        )
+        if ctx is None:
             raise NotFound("Organization")  # do not reveal that the organization exists
-        role_key = membership.role_key
+        ctx.identity = identity
+        org_id_var.set(str(org_id))
+        return ctx
     org = (await session.execute(select(Organization).where(Organization.id == org_id))).scalar_one_or_none()
     if org is None or org.deleted_at is not None:
         raise NotFound("Organization")

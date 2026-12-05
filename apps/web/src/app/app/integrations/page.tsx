@@ -8,6 +8,7 @@ import { Badge, Button, Card, ErrorNotice, Loading, PageHeader, Table, Td, fmtDa
 import { CloudConnect } from "@/components/cloud/CloudConnect";
 import { API_URL, api, isTracker, type Connector, type Integration, type Tracker } from "@/lib/api";
 import { CLOUD_PROVIDERS, type CloudProvider } from "@/lib/cloud";
+import type { SlackUserLink } from "@/lib/slack";
 
 const CATEGORIES: { key: Connector["category"]; label: string; icon: typeof Bot }[] = [
   { key: "code", label: "Code", icon: Code2 },
@@ -44,6 +45,32 @@ function McpSetup() {
       >
         <Copy className="size-4" /> {copied ? "Copied" : "Copy configuration"}
       </Button>
+    </Card>
+  );
+}
+
+function MySlackLink() {
+  const qc = useQueryClient();
+  const links = useQuery({ queryKey: ["slack-link"], queryFn: () => api<SlackUserLink[]>("/api/v1/integrations/slack/link") });
+  const unlink = useMutation({
+    mutationFn: () => api("/api/v1/integrations/slack/link", { method: "DELETE" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["slack-link"] }),
+  });
+  return (
+    <Card title="Your Slack link">
+      {links.isLoading ? <Loading /> : !links.data?.length ? (
+        <p className="text-sm text-slate-500">
+          Not linked. Message the Slack bot (say <code>link</code>) to get a one-time link; the bot only runs commands for linked users.
+        </p>
+      ) : (
+        <div className="flex items-center justify-between gap-4 text-sm">
+          <span>
+            {links.data.map((l) => `${l.slack_user_id}${l.workspace ? ` in ${l.workspace}` : ""}`).join(", ")} · the bot acts with your permissions
+          </span>
+          <Button variant="secondary" loading={unlink.isPending} onClick={() => unlink.mutate()}>Unlink</Button>
+        </div>
+      )}
+      <ErrorNotice error={links.error ?? unlink.error} />
     </Card>
   );
 }
@@ -106,6 +133,8 @@ export default function IntegrationsHub() {
           )}
           <ErrorNotice error={installed.error ?? disconnect.error} />
         </Card>
+
+        {installed.data?.some((i) => i.provider === "slack") && <MySlackLink />}
 
         <McpSetup />
 
