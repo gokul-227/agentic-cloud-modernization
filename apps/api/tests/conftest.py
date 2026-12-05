@@ -14,7 +14,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 OWNER_DSN = os.environ.get("ACF_TEST_OWNER_DSN", "postgresql://acf_owner:acf_owner_dev@127.0.0.1:55450")
-TEST_DB = "acf_test"
+TEST_DB = os.environ.get("ACF_TEST_DB", "acf_test")
 os.environ.update(
     {
         "ACF_ENVIRONMENT": "test",
