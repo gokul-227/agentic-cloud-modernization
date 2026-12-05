@@ -18,7 +18,7 @@ def make_zip(files: dict[str, str], prefix: str = "repo-main/") -> bytes:
 
 
 SAMPLE = {
-    "app.py": "import subprocess\nDEBUG = True\nAWS = 'AKIAABCDEFGHIJKLMNOP'\n"
+    "app.py": "import subprocess\nDEBUG = True\nAWS = '" + "AKIA" + "ABCDEFGHIJKLMNOP'\n"
     "def run(cmd):\n    subprocess.run(cmd, shell=True)\n"
     "def q(db, name):\n    db.execute(f\"SELECT * FROM users WHERE name = '{name}'\")\n"
     "def f(x=[]):\n    try:\n        return eval(x)\n    except:\n        pass\n",

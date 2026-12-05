@@ -13,13 +13,27 @@ import asyncpg
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-OWNER_DSN = os.environ.get("ACF_TEST_OWNER_DSN", "postgresql://acf_owner:acf_owner_dev@127.0.0.1:55450")
+
+def _load_dev_env() -> None:
+    """Read the gitignored repo-root .env.dev written by `make dev-env` (passwords never live in git)."""
+    path = Path(__file__).resolve().parents[3] / ".env.dev"
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_dev_env()
+_OWNER_PW = os.environ["ACF_OWNER_DB_PASSWORD"]
+APP_PW = os.environ["ACF_APP_DB_PASSWORD"]
+OWNER_DSN = os.environ.get("ACF_TEST_OWNER_DSN", f"postgresql://acf_owner:{_OWNER_PW}@127.0.0.1:55450")
 TEST_DB = os.environ.get("ACF_TEST_DB", "acf_test")
 os.environ.update(
     {
         "ACF_ENVIRONMENT": "test",
         "ACF_AUTH_MODE": "dev",
-        "ACF_DATABASE_URL": f"postgresql+asyncpg://acf_app:acf_app_dev@127.0.0.1:55450/{TEST_DB}",
+        "ACF_DATABASE_URL": f"postgresql+asyncpg://acf_app:{APP_PW}@127.0.0.1:55450/{TEST_DB}",
         "ACF_MIGRATION_DATABASE_URL": OWNER_DSN.replace("postgresql://", "postgresql+asyncpg://") + f"/{TEST_DB}",
         "ACF_RATE_LIMIT_PER_MINUTE": "100000",
         "ACF_LOG_LEVEL": "WARNING",
@@ -65,7 +79,7 @@ async def owner_db() -> AsyncIterator[asyncpg.Connection]:
 
 @pytest.fixture
 async def app_db() -> AsyncIterator[asyncpg.Connection]:
-    conn = await asyncpg.connect(f"postgresql://acf_app:acf_app_dev@127.0.0.1:55450/{TEST_DB}")
+    conn = await asyncpg.connect(f"postgresql://acf_app:{APP_PW}@127.0.0.1:55450/{TEST_DB}")
     yield conn
     await conn.close()
 

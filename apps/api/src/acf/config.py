@@ -10,16 +10,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="ACF_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_prefix="ACF_", env_file=(".env", "../../.env.dev"), extra="ignore")
 
     environment: Literal["development", "test", "staging", "production"] = "development"
     brand_name: str = "Agentic Cloud Factory"
     public_base_url: str = "http://localhost:3000"
 
     # The API connects with a role that is subject to row-level security.
-    database_url: str = "postgresql+asyncpg://acf_app:acf_app_dev@127.0.0.1:55450/acf"
+    database_url: str  # from .env.dev locally (make dev-env), Infisical elsewhere
     # Owner role, used only by migrations.
-    migration_database_url: str = "postgresql+asyncpg://acf_owner:acf_owner_dev@127.0.0.1:55450/acf"
+    migration_database_url: str
     redis_url: str = "redis://127.0.0.1:56390/0"
 
     auth_mode: Literal["dev", "workos"] = "dev"

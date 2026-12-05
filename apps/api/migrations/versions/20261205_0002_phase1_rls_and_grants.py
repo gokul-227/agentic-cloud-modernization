@@ -55,11 +55,8 @@ def _run(sql: str) -> None:
 
 def _app_password() -> str:
     pwd = os.environ.get("ACF_APP_DB_PASSWORD")
-    env = os.environ.get("ACF_ENVIRONMENT", "development")
     if not pwd:
-        if env in ("staging", "production"):
-            raise RuntimeError("ACF_APP_DB_PASSWORD must be set outside development")
-        pwd = "acf_app_dev"
+        raise RuntimeError("ACF_APP_DB_PASSWORD must be set (run `make dev-env` locally)")
     return pwd.replace("'", "''")
 
 

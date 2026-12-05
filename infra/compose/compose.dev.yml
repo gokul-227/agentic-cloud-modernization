@@ -4,7 +4,7 @@ services:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: acf_owner
-      POSTGRES_PASSWORD: acf_owner_dev
+      POSTGRES_PASSWORD: ${ACF_OWNER_DB_PASSWORD:?run make dev-env}
       POSTGRES_DB: acf
     ports: ["127.0.0.1:55450:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
