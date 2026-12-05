@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -248,6 +248,9 @@ async def delete_assignment(assignment_id: uuid.UUID, ctx: OrgDep) -> None:
 
 
 # ------------------------------------------------------------------ projects
+PUBLIC_PROJECT_SETTINGS = ("github", "slack", "cloud")
+
+
 class ProjectIn(BaseModel):
     workspace_id: uuid.UUID
     name: str = Field(min_length=2, max_length=200)
@@ -271,6 +274,13 @@ class ProjectOut(BaseModel):
     description: str | None
     created_at: datetime
     archived_at: datetime | None
+    # Only integration link keys are exposed; anything else in settings stays server-side.
+    settings: dict[str, object] = {}
+
+    @field_validator("settings", mode="before")
+    @classmethod
+    def _public_settings(cls, v: object) -> dict[str, object]:
+        return {k: x for k, x in (v or {}).items() if k in PUBLIC_PROJECT_SETTINGS} if isinstance(v, dict) else {}
 
 
 async def _project(ctx: OrgDep, project_id: uuid.UUID) -> Project:

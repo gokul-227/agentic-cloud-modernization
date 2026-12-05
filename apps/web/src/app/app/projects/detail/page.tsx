@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 import { Badge, Button, Card, ErrorNotice, Field, Input, Loading, PageHeader, Select, Table, Td, fmtDate } from "@/components/ui";
 import { ProductReview } from "@/components/review/ProductReview";
+import { GitHubLinkCard } from "@/components/GitHubLinkCard";
 import { api, type Environment, type Project } from "@/lib/api";
 
 function Detail() {
@@ -51,6 +52,10 @@ function Detail() {
       <ErrorNotice error={archive.error} />
       <h2 className="mb-3 text-lg font-semibold">Product review</h2>
       <ProductReview projectId={id} />
+      <h2 className="mt-10 mb-3 text-lg font-semibold">Integrations</h2>
+      <div className="grid gap-6 lg:grid-cols-2">
+        <GitHubLinkCard project={p} />
+      </div>
       <h2 className="mt-10 mb-3 text-lg font-semibold">Environments</h2>
       <div className="grid gap-6 lg:grid-cols-3">
         <Card title="Environments" className="lg:col-span-2">

@@ -8,6 +8,7 @@ import { Suspense, useMemo, useState } from "react";
 import { statusTone } from "@/components/review/ProductReview";
 import { Badge, Button, Card, Empty, ErrorNotice, Input, Loading, PageHeader, Select, fmtDate } from "@/components/ui";
 import { AREAS, AREA_LABEL, api, type Area, type Finding, type Project, type Review } from "@/lib/api";
+import { pullRequestOf, visibleAreas } from "@/lib/github";
 
 const SEV_TONE = { critical: "red", high: "red", medium: "amber", low: "slate", info: "brand" } as const;
 
@@ -104,6 +105,8 @@ function Report() {
   const r = review.data;
   const ai = r.profile.ai;
   const prof = r.profile as Record<string, unknown>;
+  const pr = pullRequestOf(r.profile);
+  const areas = visibleAreas(AREAS, r);
 
   return (
     <>
@@ -112,6 +115,15 @@ function Report() {
         description={`Started ${fmtDate(r.created_at)} · stage: ${r.product_stage} · cloud: ${r.target_cloud ?? "undecided"}`}
         actions={project.data && <Link className="text-sm text-brand-600 hover:underline" href={`/app/projects/detail/?id=${r.project_id}`}>Back to project</Link>}
       />
+      {pr && (
+        <p className="mb-4 text-sm">
+          <a className="text-brand-600 hover:underline" href={pr.url} target="_blank" rel="noreferrer">
+            Pull request #{pr.number} in {pr.repository}
+          </a>
+          {pr.title && <span className="text-slate-500"> — {pr.title}</span>}
+          <span className="ml-2 text-xs text-slate-500">Only issues introduced in the changed files are listed.</span>
+        </p>
+      )}
       {r.status !== "completed" && (
         <Card>
           <div className="flex items-center gap-3">
@@ -153,7 +165,7 @@ function Report() {
 
           <Card title="Scores by area">
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-9">
-              {AREAS.map((a) => {
+              {areas.map((a) => {
                 const v = r.scores[a];
                 return (
                   <button
@@ -204,7 +216,7 @@ function Report() {
               <div className="flex gap-2">
                 <Select value={area} onChange={(e) => setArea(e.target.value as Area | "all")} aria-label="Area">
                   <option value="all">All areas</option>
-                  {AREAS.map((a) => <option key={a} value={a}>{AREA_LABEL[a]}</option>)}
+                  {areas.map((a) => <option key={a} value={a}>{AREA_LABEL[a]}</option>)}
                 </Select>
                 <Select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status">
                   <option value="open">Open</option>

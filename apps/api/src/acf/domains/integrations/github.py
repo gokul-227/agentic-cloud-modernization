@@ -163,9 +163,14 @@ async def upsert_comment(settings: Settings, installation_id: int, full_name: st
     """Post the bot's review comment, or update its previous one on the same pull request."""
     token = await installation_token(settings, installation_id)
     async with _client(settings, token) as c:
-        r = await c.get(f"/repos/{full_name}/issues/{number}/comments", params={"per_page": 100})
-        r.raise_for_status()
-        mine = next((x for x in r.json() if MARKER in (x.get("body") or "")), None)
+        mine = None
+        for page in range(1, 11):
+            r = await c.get(f"/repos/{full_name}/issues/{number}/comments", params={"per_page": 100, "page": page})
+            r.raise_for_status()
+            batch = r.json()
+            mine = next((x for x in batch if MARKER in (x.get("body") or "")), None)
+            if mine or len(batch) < 100:
+                break
         if mine:
             (await c.patch(f"/repos/{full_name}/issues/comments/{mine['id']}", json={"body": body})).raise_for_status()
         else:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,22 +37,34 @@ def _analyse(snap: Snapshot) -> list[RawFinding]:
     return security.scan(snap) + infra.scan(snap) + quality.scan(snap)
 
 
-def _keys(f: RawFinding) -> set[tuple[str, str, str]]:
-    return {(f.rule_id, str(e.get("path")), str(e.get("snippet"))) for e in f.evidence if e.get("path")}
+def _key(rule_id: str, e: dict[str, object]) -> tuple[str, str, str]:
+    return (rule_id, str(e.get("path")), str(e.get("snippet")))
 
 
 def new_findings(base: list[RawFinding], head: list[RawFinding]) -> list[RawFinding]:
     """Findings (and evidence) present on the head but not on the base. Keyed on rule, file and
-    code snippet rather than line number, so unrelated line shifts do not create noise."""
-    seen = set().union(*(_keys(f) for f in base)) if base else set()
+    code snippet rather than line number, so unrelated line shifts do not create noise. Keys are
+    counted, so a second occurrence (e.g. another secret, whose snippet is always redacted) in a
+    file that already had one is still reported."""
+    remaining = Counter(_key(f.rule_id, e) for f in base for e in f.evidence if e.get("path"))
     out = []
     for f in head:
-        ev = [e for e in f.evidence if (f.rule_id, str(e.get("path")), str(e.get("snippet"))) not in seen]
+        ev = []
+        for e in f.evidence:
+            k = _key(f.rule_id, e)
+            if remaining[k] > 0:
+                remaining[k] -= 1
+            else:
+                ev.append(e)
         if ev:
             out.append(
                 RawFinding(f.area, f.severity, f.title, f.description, f.recommendation, f.rule_id, ev, f.effort)
             )
     return sorted(out, key=lambda f: SEV_RANK[f.severity])
+
+
+def _cell(v: object) -> str:
+    return " ".join(str(v).split()).replace("|", "\\|")
 
 
 def comment(settings: Settings, found: list[RawFinding], files: int, review_id: uuid.UUID, head_sha: str) -> str:
@@ -69,7 +82,8 @@ def comment(settings: Settings, found: list[RawFinding], files: int, review_id: 
         for f in found[:20]:
             e = f.evidence[0]
             where = f"`{e.get('path')}:{e.get('line')}`" if e.get("line") else f"`{e.get('path')}`"
-            lines.append(f"| {SEV_ICON[f.severity]} {f.severity} | {f.title} | {where} | {f.recommendation} |")
+            sev = f"{SEV_ICON[f.severity]} {f.severity}"
+            lines.append(f"| {sev} | {_cell(f.title)} | {_cell(where)} | {_cell(f.recommendation)} |")
         if len(found) > 20:
             lines.append(f"\n…and {len(found) - 20} more.")
     lines += ["", f"[Full report]({url}) · commit `{head_sha[:7]}` · static analysis only, nothing was executed."]

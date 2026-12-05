@@ -61,7 +61,7 @@ export type Workspace = {
   created_at: string;
   archived_at: string | null;
 };
-export type Project = Workspace & { workspace_id: string };
+export type Project = Workspace & { workspace_id: string; settings?: Record<string, unknown> };
 export type Environment = { id: string; project_id: string; key: string; name: string; tier: string; created_at: string };
 export type Member = { user_id: string; email: string; display_name: string; role_key: string; joined_at: string };
 export type Role = { key: string; name: string; builtin: boolean; permissions: string[] };
