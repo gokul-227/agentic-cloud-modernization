@@ -546,8 +546,14 @@ def enabled_regions(sc: _Scan, fallback: list[str]) -> tuple[list[str], dict[str
     return list(fallback) or ["us-east-1"], {"source": "connection", "reason": reason}
 
 
-def scan(role_arn: str, external_id: str, regions: list[str]) -> tuple[list[RawFinding], dict[str, object]]:
-    """Assume the role and collect read-only inventory and findings across all enabled regions.
+def scan(
+    role_arn: str, external_id: str, regions: list[str], *, allowlist: bool = False
+) -> tuple[list[RawFinding], dict[str, object]]:
+    """Assume the role and collect read-only inventory and findings.
+
+    With ``allowlist`` (the connection configured explicit regions) only ``regions`` are scanned;
+    otherwise every region enabled for the account is discovered and scanned, ``regions`` being the
+    fallback if discovery is denied. The mode is recorded in ``region_mode``.
 
     Regions are scanned concurrently (bounded pool); each check in each region fails independently
     and is recorded in ``errors``. Global services (IAM, S3 listing, Cost Explorer) run once."""
@@ -555,7 +561,10 @@ def scan(role_arn: str, external_id: str, regions: list[str]) -> tuple[list[RawF
     session = boto3.Session(**creds)
     m = ROLE_ARN_RE.match(role_arn)
     sc = _Scan(session, m.group(1) if m else "unknown")
-    regions, discovery = enabled_regions(sc, regions)
+    if allowlist and regions:
+        regions, discovery = sorted(set(regions)), {"source": "allowlist"}
+    else:
+        regions, discovery = enabled_regions(sc, regions)
     with ThreadPoolExecutor(max_workers=min(REGION_WORKERS, len(regions)), thread_name_prefix="aws-scan") as pool:
         list(pool.map(sc.region, regions))
     sc.run("s3", sc.s3)
@@ -565,6 +574,7 @@ def scan(role_arn: str, external_id: str, regions: list[str]) -> tuple[list[RawF
         "provider": "aws",
         "account": sc.account,
         "regions": regions,
+        "region_mode": "allowlist" if discovery["source"] == "allowlist" else "all_enabled",
         "region_discovery": discovery,
         "regions_with_errors": sorted({k.split(":", 1)[1] for k in sc.errors if ":" in k}),
         "checks_ok": sorted(sc.checked),

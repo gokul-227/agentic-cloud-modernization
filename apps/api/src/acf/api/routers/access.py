@@ -166,6 +166,36 @@ async def update_member(user_id: uuid.UUID, body: MemberUpdate, ctx: OrgDep) -> 
     )
 
 
+@router.delete("/members/me", status_code=204)
+async def leave_organization(ctx: OrgDep) -> None:
+    """A member leaves the organization on their own (no members:manage needed)."""
+    if ctx.identity.kind != "user" or ctx.identity.user_id is None:
+        raise ProblemError(403, "user_required", "Forbidden", "Only a signed-in user can leave an organization")
+    user_id = ctx.identity.user_id
+    m = (
+        await ctx.session.execute(
+            select(Membership).where(Membership.organization_id == ctx.org_id, Membership.user_id == user_id)
+        )
+    ).scalar_one_or_none()
+    if m is None:
+        raise NotFound("Member")
+    if m.role_key == "org_owner" and await _owner_count(ctx) <= 1:
+        raise Conflict("An organization must keep at least one owner")
+    await ctx.session.delete(m)
+    await slack_links.remove_user_links(
+        ctx.session, org_id=ctx.org_id, user_id=user_id, actor=ctx.actor, ip=ctx.ip, reason="member_left"
+    )
+    await record(
+        ctx.session,
+        org_id=ctx.org_id,
+        actor=ctx.actor,
+        action="member.left",
+        resource_type="membership",
+        resource_id=user_id,
+        ip_address=ctx.ip,
+    )
+
+
 @router.delete("/members/{user_id}", status_code=204)
 async def remove_member(user_id: uuid.UUID, ctx: OrgDep) -> None:
     ctx.require(P.MEMBERS_MANAGE)

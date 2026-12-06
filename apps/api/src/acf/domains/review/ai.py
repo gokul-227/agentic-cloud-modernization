@@ -5,7 +5,6 @@ labelled with origin='ai' and a confidence no higher than 0.8."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import posixpath
 import re
@@ -19,7 +18,9 @@ from acf.domains.review.models import AREAS, SEVERITIES
 # Groq's free tier allows roughly 8k tokens per minute for large models, so the review is split in
 # two calls with compact inputs: findings/summary first, then the three-cloud options.
 BUDGET = 12_000
-CLOUD_RETRY_DELAY = 30.0  # seconds to wait before retrying a rate-limited cloud-options call
+# A rate-limited cloud-options call is not waited on inline: the review finishes as partial and the
+# engine retries in the background after these delays (seconds), then gives up.
+CLOUD_RETRY_DELAYS: tuple[float, ...] = (120.0, 300.0, 600.0)
 KEY_FILES = (
     "readme.md",
     "package.json",
@@ -170,15 +171,13 @@ def cloud_digest(
     return "\n\n".join(parts)[:6000]
 
 
+def rate_limited(exc: BaseException) -> bool:
+    return bool(re.search(r"429|rate", str(exc), re.I))
+
+
 async def cloud_options(settings: Settings, digest_text: str, preferred: str | None) -> tuple[dict, str]:
-    """Second AI call. Retries once after a pause if the provider rate-limited us."""
-    try:
-        data, model = await complete_json(settings, CLOUD_SYSTEM, digest_text, max_tokens=3000)
-    except NoModelAvailable as exc:
-        if not re.search(r"429|rate", str(exc), re.I):
-            raise
-        await asyncio.sleep(CLOUD_RETRY_DELAY)
-        data, model = await complete_json(settings, CLOUD_SYSTEM, digest_text, max_tokens=3000)
+    """Second AI call. Never waits on a rate limit: the caller schedules a background retry."""
+    data, model = await complete_json(settings, CLOUD_SYSTEM, digest_text, max_tokens=3000)
     return validate_cloud_options(data, preferred), model
 
 
@@ -276,13 +275,13 @@ async def review(
             )
     extra: dict[str, object] = {k: data.get(k) for k in ("summary", "product_understanding", "requirements_refined")}
     preferred = cloud if cloud in CLOUDS else None
+    cdigest = cloud_digest(profile, mapping or [], requirements, data.get("summary"), prior + out, stage, cloud)
     try:
-        opts, _ = await cloud_options(
-            settings,
-            cloud_digest(profile, mapping or [], requirements, data.get("summary"), prior + out, stage, cloud),
-            preferred,
-        )
+        opts, _ = await cloud_options(settings, cdigest, preferred)
         extra.update(opts)
     except (NoModelAvailable, InvalidCloudOptions) as exc:
         extra["partial"] = f"cloud options unavailable: {str(exc)[:300]}"
+        if isinstance(exc, NoModelAvailable) and rate_limited(exc):
+            # In-memory only (the engine pops it): the digest is never persisted.
+            extra["cloud_retry"] = {"digest": cdigest, "preferred": preferred, "error": str(exc)[:300]}
     return out, extra, model

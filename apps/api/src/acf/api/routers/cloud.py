@@ -87,22 +87,29 @@ async def aws_template() -> PlainTextResponse:
 
 class AwsConnectIn(BaseModel):
     account_id: str = Field(pattern=r"^\d{12}$")
-    regions: list[str] = Field(default_factory=lambda: ["us-east-1"], min_length=1, max_length=20)
+    # Omitted: scan every region enabled for the account. Given: scan only these (allow-list).
+    regions: list[str] | None = Field(default=None, min_length=1, max_length=20)
 
 
 @router.post("/api/v1/integrations/aws/connect", status_code=201, response_model=ConnectOut)
 async def aws_connect(body: AwsConnectIn, ctx: OrgDep, settings: SettingsDep) -> ConnectOut:
     ctx.require(P.INTEGRATION_MANAGE)
     _require_aws(settings)
-    if not all(aws.REGION_RE.match(r) for r in body.regions):
+    if body.regions is not None and not all(aws.REGION_RE.match(r) for r in body.regions):
         raise ProblemError(422, "invalid_region", "Invalid AWS region name")
+    regions = body.regions or ["us-east-1"]
+    mode = "allowlist" if body.regions else "all_enabled"
     ext = aws.new_external_id()
     i = await _create(
-        ctx, "aws", ext, f"AWS {body.account_id}", {"account_id": body.account_id, "regions": body.regions}
+        ctx,
+        "aws",
+        ext,
+        f"AWS {body.account_id}",
+        {"account_id": body.account_id, "regions": regions, "region_mode": mode},
     )
     return ConnectOut(
         integration=IntegrationOut.model_validate(i),
-        quick_create_url=aws.quick_create_url(settings, ext, body.regions[0]),
+        quick_create_url=aws.quick_create_url(settings, ext, regions[0]),
         template=aws.template(),
         instructions=[
             f"Sign in to AWS account {body.account_id} and open the CloudFormation link.",

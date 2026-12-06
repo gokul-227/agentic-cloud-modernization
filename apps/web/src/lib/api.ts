@@ -154,7 +154,14 @@ export type Review = {
   overall_score: number | null;
   summary: string | null;
   coverage: {
-    ai?: { used: boolean; model?: string; reason?: string; partial?: boolean; partial_reason?: string };
+    ai?: {
+      used: boolean;
+      model?: string;
+      reason?: string;
+      partial?: boolean;
+      partial_reason?: string;
+      cloud_retry?: CloudRetry;
+    };
     dependencies?: { checked: boolean; pinned_dependencies?: number; vulnerable_packages?: number; error?: string; reason?: string };
     not_analysed?: Area[];
     files_analysed?: number;
@@ -249,4 +256,22 @@ export function ticketRequest(provider: Tracker, integrationId: string, target: 
   return provider === "jira"
     ? { integration_id: integrationId, project_key: target, ...(issueType ? { issue_type: issueType } : {}) }
     : { integration_id: integrationId, team_id: target };
+}
+
+/** Background retry of rate-limited cloud options (coverage.ai.cloud_retry). */
+export type CloudRetry = { pending: boolean; attempts: number; max_attempts?: number; last_error?: string; succeeded?: boolean };
+
+export function cloudOptionsPending(r: { status: string; coverage?: { ai?: { cloud_retry?: CloudRetry } } } | undefined): boolean {
+  return !!r && r.status === "completed" && !!r.coverage?.ai?.cloud_retry?.pending;
+}
+
+/** A tracker site dropped from the latest consent: its old grant no longer works. */
+export function needsReconnect(i: { status: string }): boolean {
+  return i.status === "needs_reconnect";
+}
+
+/** Site names the OAuth callback skipped because another organization already connected them. */
+export function skippedSites(params: URLSearchParams | null): string[] {
+  const raw = params?.get("skipped");
+  return raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [];
 }

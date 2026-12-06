@@ -13,6 +13,7 @@ import {
   AREAS,
   AREA_LABEL,
   api,
+  cloudOptionsPending,
   isTracker,
   type Area,
   type Finding,
@@ -96,7 +97,8 @@ function Report() {
     queryKey: ["review", id],
     queryFn: () => api<Review>(`/api/v1/reviews/${id}`),
     enabled: !!id,
-    refetchInterval: (q) => (q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : false),
+    refetchInterval: (q) =>
+      q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : cloudOptionsPending(q.state.data) ? 30000 : false,
   });
   const done = review.data?.status === "completed";
   const findings = useQuery({
@@ -188,7 +190,12 @@ function Report() {
                 <div><dt>Dependencies checked</dt><dd className="font-semibold">{r.coverage.dependencies?.checked ? r.coverage.dependencies.pinned_dependencies : "no"}</dd></div>
                 <div><dt>AI analysis</dt><dd className="font-semibold">{r.coverage.ai?.used ? r.coverage.ai.model : "not used"}</dd></div>
               </dl>
-              {r.coverage.ai?.partial && <p className="mt-2 text-xs text-amber-600">AI analysis partial: {r.coverage.ai.partial_reason}</p>}
+              {cloudOptionsPending(r) && (
+                <p className="mt-2 text-xs text-sky-700 dark:text-sky-300">
+                  Cloud options are being generated, check back in a few minutes.
+                </p>
+              )}
+              {r.coverage.ai?.partial && !cloudOptionsPending(r) && <p className="mt-2 text-xs text-amber-600">AI analysis partial: {r.coverage.ai.partial_reason}</p>}
               {!r.coverage.ai?.used && r.coverage.ai?.reason && <p className="mt-2 text-xs text-amber-600">AI analysis unavailable: {r.coverage.ai.reason}</p>}
               {r.coverage.dependencies?.error && <p className="mt-1 text-xs text-amber-600">{r.coverage.dependencies.error}</p>}
             </Card>

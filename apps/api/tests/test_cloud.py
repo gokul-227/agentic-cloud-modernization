@@ -232,6 +232,39 @@ def test_scanner_covers_all_enabled_regions(aws_env):
     assert not stats["errors"] and stats["regions_with_errors"] == []
 
 
+def test_scanner_allowlist_scans_only_configured_regions(aws_env):
+    role_arn = _role()
+    boto3.client("ec2", region_name="eu-west-1").run_instances(ImageId="ami-12c6146b", MinCount=1, MaxCount=1)
+    boto3.client("ec2", region_name="ap-southeast-2").run_instances(ImageId="ami-12c6146b", MinCount=1, MaxCount=1)
+    findings, stats = aws.scan(role_arn, "acf-external", ["eu-west-1", "us-east-1"], allowlist=True)
+    assert stats["regions"] == ["eu-west-1", "us-east-1"]
+    assert stats["region_mode"] == "allowlist" and stats["region_discovery"] == {"source": "allowlist"}
+    assert stats["inventory"]["ec2_instances"] == 1  # ap-southeast-2 was not scanned
+    assert not any(c.endswith("ap-southeast-2") for c in stats["checks_ok"])
+    _, all_stats = aws.scan(role_arn, "acf-external", ["us-east-1"])
+    assert all_stats["region_mode"] == "all_enabled" and len(all_stats["regions"]) > 2
+
+
+async def test_aws_connect_records_region_mode(client, make_user, aws_env):
+    u = await make_user("awsr")
+    await u.create_org()
+    body, _ = await _connect_aws(client, u)
+    assert body["integration"]["config"]["region_mode"] == "all_enabled"
+    r = await client.post(
+        "/api/v1/integrations/aws/connect",
+        json={"account_id": ACCOUNT, "regions": ["eu-west-1"]},
+        headers=u.h(),
+    )
+    assert r.status_code == 201, r.text
+    cfg = r.json()["integration"]["config"]
+    assert cfg["region_mode"] == "allowlist" and cfg["regions"] == ["eu-west-1"]
+    assert "region=eu-west-1" in r.json()["quick_create_url"]
+    bad = await client.post(
+        "/api/v1/integrations/aws/connect", json={"account_id": ACCOUNT, "regions": []}, headers=u.h()
+    )
+    assert bad.status_code == 422
+
+
 def test_scanner_falls_back_and_records_region_failures(aws_env, monkeypatch):
     from botocore.exceptions import ClientError
 

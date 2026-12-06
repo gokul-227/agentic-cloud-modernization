@@ -6,6 +6,7 @@ import logging
 import uuid
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import urlencode
 
 import httpx
 import jwt
@@ -14,6 +15,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from acf.api.deps import OrgDep, SessionDep, SettingsDep, _bind
 from acf.api.routers.reviews import _project, get_review
@@ -29,6 +31,7 @@ from acf.rbac import P
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["tickets"])
 TrackerKey = Literal["jira", "linear"]
+NEEDS_RECONNECT = "needs_reconnect"
 
 
 def _audience(provider: str) -> str:
@@ -96,6 +99,8 @@ async def install_callback(
     grant_id = uuid.uuid4().hex
     sealed = secrets_box.seal(settings, bundle)
     connected = 0
+    skipped: list[str] = []
+    replaced_grants: set[str] = set()
     for acct in accts:
         existing = (
             await session.execute(
@@ -104,8 +109,12 @@ async def install_callback(
         ).scalar_one_or_none()
         config = {**acct.config, "grant_id": grant_id}
         if existing is not None:  # reconnect: replace the grant
+            if (old := (existing.config or {}).get("grant_id")) and old != grant_id:
+                replaced_grants.add(str(old))
             existing.credential_ref, existing.status, existing.display_name = sealed, "active", acct.display_name
-            existing.config = {**(existing.config or {}), **config}
+            existing.config = {
+                k: v for k, v in {**(existing.config or {}), **config}.items() if k != "reconnect_reason"
+            }
             action = "integration.reconnected"
         else:
             try:
@@ -123,7 +132,10 @@ async def install_callback(
                         )
                     )
             except IntegrityError:
-                continue  # one site / workspace belongs to one organization: skip it, keep the others
+                # One site / workspace belongs to one organization: skip it, keep the others, and tell
+                # the user which of *their* sites was skipped (never which organization holds it).
+                skipped.append(acct.display_name)
+                continue
             action = "integration.connected"
         connected += 1
         await record(
@@ -134,15 +146,55 @@ async def install_callback(
             resource_type="integration",
             details={"provider": provider, "account": acct.display_name, "external_id": acct.external_id},
         )
+    if replaced_grants:
+        await _flag_missing_sites(session, org, user, provider, replaced_grants, {a.external_id for a in accts})
+    skipped_q = f"&{urlencode({'skipped': ','.join(skipped)[:500]})}" if skipped else ""
     if not connected:
-        return fail("already_connected")
-    return RedirectResponse(f"{web}?connected={provider}", status_code=303)
+        return RedirectResponse(f"{web}?error=already_connected{skipped_q}", status_code=303)
+    return RedirectResponse(f"{web}?connected={provider}{skipped_q}", status_code=303)
+
+
+async def _flag_missing_sites(
+    session: AsyncSession, org: uuid.UUID, user: uuid.UUID, provider: str, grants: set[str], consented: set[str]
+) -> None:
+    """Sites connected through a grant this consent replaced, but absent from the new consent, keep a
+    dead token: mark them as needing a reconnect instead of failing later on ticket creation."""
+    rows = (
+        await session.execute(
+            select(Integration).where(
+                Integration.provider == provider,
+                Integration.config["grant_id"].astext.in_(grants),
+                Integration.external_id.not_in(consented),
+            )
+        )
+    ).scalars()
+    for r in rows:
+        r.status = NEEDS_RECONNECT
+        r.config = {**(r.config or {}), "reconnect_reason": "site_not_in_consent"}
+        await record(
+            session,
+            org_id=org,
+            actor=Actor("user", str(user)),
+            action="integration.needs_reconnect",
+            resource_type="integration",
+            resource_id=r.id,
+            details={"provider": provider, "account": r.display_name, "reason": "site_not_in_consent"},
+        )
 
 
 async def _tracker_integration(ctx: OrgDep, integration_id: uuid.UUID) -> Integration:
     i = (await ctx.session.execute(select(Integration).where(Integration.id == integration_id))).scalar_one_or_none()
     if i is None or i.provider not in trackers.PROVIDERS:
         raise NotFound("Integration")
+    if i.status == NEEDS_RECONNECT:
+        raise ProblemError(
+            409,
+            "needs_reconnect",
+            "Reconnect this integration",
+            f"{i.display_name} was not included when {i.provider.title()} was last connected. "
+            "Reconnect and grant access to this site.",
+            reason=(i.config or {}).get("reconnect_reason"),
+        )
     if i.status != "active":
         raise ProblemError(409, "integration_inactive", "Integration is not active", f"Status: {i.status}")
     return i

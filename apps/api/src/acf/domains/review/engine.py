@@ -166,6 +166,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         mapping = cloud_map.service_mapping(profile, snap)
         profile["cloud_mapping"] = {"source": "deterministic", "rows": mapping}
     extra: dict[str, object] = {}
+    cloud_retry: object = None
     if providers(settings) and (snap is not None or reqs):
         await _set(org_id, review_id, stage="AI architecture, product and cost review")
         try:
@@ -177,8 +178,16 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
                 else {"requirements", "architecture", "cloud", "features", "cost"}
             )
             coverage["ai"] = {"used": True, "model": model}
+            cloud_retry = extra.pop("cloud_retry", None)
             if extra.get("partial"):
                 coverage["ai"] = {**coverage["ai"], "partial": True, "partial_reason": extra.pop("partial")}
+            if isinstance(cloud_retry, dict):
+                coverage["ai"]["cloud_retry"] = {
+                    "pending": True,
+                    "attempts": 0,
+                    "max_attempts": len(ai.CLOUD_RETRY_DELAYS),
+                    "last_error": cloud_retry["error"],
+                }
         except NoModelAvailable as exc:
             coverage["ai"] = {"used": False, "reason": f"model providers failed: {exc}"}
     else:
@@ -222,10 +231,63 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
                 finished_at=datetime.now(UTC),
             )
         )
+    if isinstance(cloud_retry, dict):
+        _spawn(retry_cloud_options(org_id, review_id, str(cloud_retry["digest"]), cloud_retry.get("preferred")))
     return True
 
 
-def schedule(org_id: uuid.UUID, review_id: uuid.UUID) -> None:
-    task = asyncio.get_running_loop().create_task(run_review(org_id, review_id))
+def _spawn(coro: Awaitable[None]) -> None:
+    task = asyncio.get_running_loop().create_task(coro)  # type: ignore[arg-type]
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+
+
+async def _update_cloud_retry(
+    org_id: uuid.UUID, review_id: uuid.UUID, retry: dict[str, object], opts: dict | None = None
+) -> None:
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+        if rv is None:
+            return
+        coverage = dict(rv.coverage or {})
+        ai_cov = dict(coverage.get("ai") or {})
+        ai_cov["cloud_retry"] = retry
+        if opts is not None:
+            ai_cov["partial"] = False
+            ai_cov.pop("partial_reason", None)
+            profile = dict(rv.profile or {})
+            profile["ai"] = {**dict(profile.get("ai") or {}), **opts}
+            rv.profile = profile
+        coverage["ai"] = ai_cov
+        rv.coverage = coverage
+
+
+async def retry_cloud_options(org_id: uuid.UUID, review_id: uuid.UUID, digest: str, preferred: str | None) -> None:
+    """Background retry of a rate-limited cloud-options call with backoff (ai.CLOUD_RETRY_DELAYS).
+    On success the options are merged into the review profile; state is kept in coverage.ai.cloud_retry."""
+    settings = get_settings()
+    delays = ai.CLOUD_RETRY_DELAYS
+    for attempt, delay in enumerate(delays, start=1):
+        await asyncio.sleep(delay)
+        retry: dict[str, object] = {"pending": True, "attempts": attempt, "max_attempts": len(delays)}
+        try:
+            opts, _ = await ai.cloud_options(settings, digest, preferred)
+        except (NoModelAvailable, ai.InvalidCloudOptions) as exc:
+            retry["last_error"] = str(exc)[:300]
+            retry["pending"] = attempt < len(delays)
+            await _update_cloud_retry(org_id, review_id, retry)
+            continue
+        except Exception as exc:
+            log.exception("cloud options retry failed for review %s", review_id)
+            retry.update(pending=False, last_error=f"retry error ({type(exc).__name__})")
+            await _update_cloud_retry(org_id, review_id, retry)
+            return
+        retry["pending"] = False
+        retry["succeeded"] = True
+        await _update_cloud_retry(org_id, review_id, retry, opts)
+        return
+
+
+def schedule(org_id: uuid.UUID, review_id: uuid.UUID) -> None:
+    _spawn(run_review(org_id, review_id))

@@ -416,6 +416,56 @@ async def test_jira_issue_types_and_selection(client, make_user, fake):
     }
 
 
+async def test_jira_reconnect_without_site_flags_needs_reconnect(client, make_user, fake):
+    u = await make_user("jnr")
+    _, findings = await reviewed(client, u)
+    site2 = {"id": f"cloud-{uuid.uuid4().hex[:8]}", "name": "acme-eu", "url": "https://acme-eu.atlassian.net"}
+    fake.sites = [fake.site, site2]
+    await connect(client, u, "jira")
+    fake.sites = [fake.site]  # the new consent no longer includes acme-eu
+    await connect(client, u, "jira")
+    rows = {i["external_id"]: i for i in (await client.get("/api/v1/integrations", headers=u.h())).json()}
+    eu, us = rows[site2["id"]], rows[fake.site["id"]]
+    assert us["status"] == "active"
+    assert eu["status"] == "needs_reconnect" and eu["config"]["reconnect_reason"] == "site_not_in_consent"
+    r = await client.post(
+        f"/api/v1/findings/{findings[0]['id']}/ticket",
+        headers=u.h(),
+        json={"integration_id": eu["id"], "project_key": "SHOP"},
+    )
+    assert r.status_code == 409 and r.json()["code"] == "needs_reconnect" and "acme-eu" in r.json()["detail"]
+    assert fake.issue_posts() == []
+    audit = [e["action"] for e in (await client.get("/api/v1/audit-events", headers=u.h())).json()["items"]]
+    assert "integration.needs_reconnect" in audit
+
+    # Granting the site again restores it and clears the reason.
+    fake.sites = [fake.site, site2]
+    await connect(client, u, "jira")
+    eu = next(i for i in (await client.get("/api/v1/integrations", headers=u.h())).json() if i["id"] == eu["id"])
+    assert eu["status"] == "active" and "reconnect_reason" not in eu["config"]
+
+
+async def test_jira_skipped_sites_are_reported_without_other_org(client, make_user, fake):
+    a, b = await make_user("jsa"), await make_user("jsb")
+    await a.create_org()
+    await b.create_org()
+    await connect(client, a, "jira")  # acme belongs to A
+    own = {"id": f"cloud-{uuid.uuid4().hex[:8]}", "name": "b-site", "url": "https://b-site.atlassian.net"}
+    fake.sites = [fake.site, own]
+    url = (await client.get("/api/v1/integrations/jira/install", headers=b.h())).json()["url"]
+    state = parse_qs(urlparse(url).query)["state"][0]
+    r = await client.get(f"/api/v1/integrations/jira/callback?code=ok&state={state}")
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    assert q["connected"] == ["jira"] and q["skipped"] == ["acme"]
+    assert a.org not in r.headers["location"]
+    fake.sites = [fake.site]
+    url = (await client.get("/api/v1/integrations/jira/install", headers=b.h())).json()["url"]
+    state = parse_qs(urlparse(url).query)["state"][0]
+    r = await client.get(f"/api/v1/integrations/jira/callback?code=ok&state={state}")
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    assert q["error"] == ["already_connected"] and q["skipped"] == ["acme"]
+
+
 def test_pick_issue_type_rules():
     task, bug, story = {"id": "1", "name": "Task"}, {"id": "2", "name": "Bug"}, {"id": "3", "name": "Story"}
     assert trackers.pick_issue_type([story, bug, task], None) == task
