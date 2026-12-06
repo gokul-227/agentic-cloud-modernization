@@ -712,19 +712,151 @@ KIND_PRICING = {
     "identity": "managed",
     "config": "managed",
     "iam": "managed",
+    "email": "managed",
 }
 
 
 def annotate_targets(targets: dict[str, Any] | None) -> None:
     """Add a ``pricing`` text (pricing model and free-tier relevance, no prices) to each target row."""
-    if not isinstance(targets, dict):
-        return
-    for cloud in ("aws", "azure", "gcp"):
-        block = targets.get(cloud)
-        if not isinstance(block, dict):
-            continue
+    for cloud, block in _target_clouds(targets).items():
         for row in block.get("rows") or []:
             if row.get("kind") == "external":
                 continue
             key = KIND_PRICING.get(str(row.get("kind")), "compute")
             row["pricing"] = PRICING[key][cloud]
+
+
+def _target_clouds(targets: object) -> dict[str, dict[str, Any]]:
+    """Per-cloud blocks of target_architectures, new (``clouds``) or old (top-level keys) shape."""
+    if not isinstance(targets, dict):
+        return {}
+    src = targets.get("clouds") if isinstance(targets.get("clouds"), dict) else targets
+    return {c: src[c] for c in ("aws", "azure", "gcp") if isinstance(src.get(c), dict)}
+
+
+# --- relative cost level per cloud --------------------------------------------------------------
+# Each driver moves one or more clouds lower or higher than the others for THIS workload. Drivers come
+# from pricing models of the mapped services and the workload shape; no prices or percentages.
+BURSTY = re.compile(
+    r"burst|spik|seasonal|peak|occasional|low traffic|intermittent|unpredictable|scale to zero|event[- ]driven", re.I
+)
+STEADY = re.compile(r"24/7|always[- ]on|steady|constant load|high throughput|continuous", re.I)
+_CLOUDS = ("aws", "azure", "gcp")
+_LABEL = {"aws": "AWS", "azure": "Azure", "gcp": "Google Cloud"}
+
+
+def relative_costs(
+    targets: dict[str, Any] | None,
+    profile: dict[str, Any] | None,
+    invested: list[str] | None = None,
+    requirements_text: str = "",
+    stage: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """{cloud: {"level": lower|similar|higher, "reasoning", "drivers": [...]}} from rules only."""
+    profile = profile or {}
+    clouds = _target_clouds(targets)
+    rows = [r for b in clouds.values() for r in b.get("rows") or []]
+    plat = (targets or {}).get("platform") if isinstance(targets, dict) else None
+    plat_key = plat.get("key") if isinstance(plat, dict) else None
+    kinds = {str(r.get("kind")) for r in rows}
+    drivers: list[dict[str, Any]] = []
+
+    def drive(name: str, effects: dict[str, str], detail: str) -> None:
+        drivers.append({"driver": name, "effects": effects, "detail": detail})
+
+    sqlserver = any("SQL Server" in str(r.get("service")) for r in rows) or any(
+        "SQL Server" == str(r.get("current")) for r in rows
+    )
+    if sqlserver:
+        drive(
+            "SQL Server licensing",
+            {"azure": "lower", "aws": "higher", "gcp": "higher"},
+            "SQL Server licences: Azure Hybrid Benefit lets existing licences with Software Assurance cover Azure SQL; "
+            "Amazon RDS for SQL Server and Cloud SQL for SQL Server include the licence in the instance rate "
+            "(or need licence mobility).",
+        )
+    shape_bursty = bool(BURSTY.search(requirements_text)) or (stage in ("idea", "early"))
+    shape_steady = bool(STEADY.search(requirements_text)) or (bool(kinds & {"worker", "queue"}) and not shape_bursty)
+    if plat_key == "kubernetes":
+        drive(
+            "Kubernetes control plane",
+            {"aws": "higher", "azure": "lower"},
+            "AKS Free tier has no control-plane fee; Amazon EKS bills every cluster per hour; GKE's monthly free-tier "
+            "credit covers one zonal or Autopilot cluster.",
+        )
+    elif plat_key in ("containers", None) and kinds & {"service", "frontend"} and shape_bursty and not shape_steady:
+        drive(
+            "Bursty / low-traffic containers",
+            {"aws": "higher", "gcp": "lower", "azure": "lower"},
+            "Workload looks bursty or early-stage: Cloud Run and Azure Container Apps scale to zero and include a "
+            "monthly free grant; ECS on Fargate tasks bill while running and do not scale to zero (App Runner can "
+            "pause provisioned instances but keeps a memory charge).",
+        )
+    elif plat_key == "serverless":
+        drive(
+            "Serverless functions",
+            {},
+            "Functions bill per request and duration on all three clouds with monthly free allowances; "
+            "no cloud is structurally cheaper for this shape.",
+        )
+    if shape_steady:
+        drive(
+            "Steady always-on load",
+            {},
+            "Always-on services and data stores: Savings Plans / Reserved Instances (AWS), reservations and "
+            "savings plans (Azure) and committed use discounts (Google Cloud) all apply; commitments, not the "
+            "cloud, decide the level.",
+        )
+    if any(
+        str(r.get("kind")) == "database" and "Cosmos" in str(r.get("service"))
+        for r in clouds.get("azure", {}).get("rows") or []
+    ):
+        drive(
+            "Key-value / document database",
+            {"azure": "higher"},
+            "Azure Cosmos DB provisioned throughput bills a minimum RU/s per container or database even when idle; "
+            "DynamoDB on-demand and Firestore bill per request.",
+        )
+    if "ai" in kinds:
+        drive(
+            "AI model usage",
+            {},
+            "Model APIs bill per token on all three clouds; model choice drives cost more than the cloud.",
+        )
+    for c in invested or []:
+        if c in _CLOUDS:
+            others = {o: "higher" for o in _CLOUDS if o != c}
+            drive(
+                f"Existing {_LABEL[c]} investment",
+                {c: "lower", **others},
+                "Moving off the current cloud adds data transfer out (egress) for the migration, a period of dual "
+                "running and re-implementing IaC; staying avoids these one-off and transition costs.",
+            )
+    net = {
+        c: sum(1 if d["effects"].get(c) == "higher" else -1 if d["effects"].get(c) == "lower" else 0 for d in drivers)
+        for c in _CLOUDS
+    }
+    lo, hi = min(net.values()), max(net.values())
+    out: dict[str, dict[str, Any]] = {}
+    for c in _CLOUDS:
+        level = "similar" if lo == hi else "lower" if net[c] == lo else "higher" if net[c] == hi else "similar"
+        mine = [d for d in drivers if d["effects"].get(c)]
+        neutral = [d for d in drivers if not d["effects"]]
+        if mine:
+            reasoning = " ".join(f"{d['driver']} ({d['effects'][c]}): {d['detail']}" for d in mine)
+        elif neutral:
+            reasoning = " ".join(f"{d['driver']}: {d['detail']}" for d in neutral)
+        else:
+            reasoning = (
+                "No pricing-model difference between the clouds for the mapped services; cost depends on usage, "
+                "sizing and commitments."
+            )
+        out[c] = {
+            "level": level,
+            "reasoning": reasoning,
+            "drivers": [
+                {"driver": d["driver"], "effect": d["effects"].get(c, "neutral"), "detail": d["detail"]}
+                for d in drivers
+            ],
+        }
+    return out

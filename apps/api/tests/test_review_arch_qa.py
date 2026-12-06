@@ -200,9 +200,9 @@ def test_ai_sdk_usage_becomes_ai_dependency():
     assert n["gemini_api"]["kind"] == "ai" and n["gemini_api"]["ai_provider"] == "gcp"
     assert ("shoppingassistantservice", "gemini_api") in edges(g)
     t = cloud_map.target_architectures(g, {"has_kubernetes": True})
-    rows = {r["component"]: r for r in t["aws"]["rows"]}
+    rows = {r["component"]: r for r in t["clouds"]["aws"]["rows"]}
     assert rows["gemini_api"]["service"] == "Amazon Bedrock"
-    assert {r["component"]: r for r in t["gcp"]["rows"]}["gemini_api"]["service"].startswith("current:")
+    assert {r["component"]: r for r in t["clouds"]["gcp"]["rows"]}["gemini_api"].get("existing") is True
 
 
 def test_ai_detection_from_code_and_env():
@@ -230,7 +230,7 @@ def test_load_generator_is_tooling_not_target():
     assert any(t["name"] == "loadgenerator" for t in g["tooling"])
     assert not any("loadgenerator" in (e["source"], e["target"]) for e in g["edges"])
     t = cloud_map.target_architectures(g, {"has_kubernetes": True})
-    assert "loadgenerator" not in {r["component"] for r in t["aws"]["rows"]}
+    assert "loadgenerator" not in {r["component"] for r in t["clouds"]["aws"]["rows"]}
     assert t["tooling"] == ["loadgenerator"]
 
 
@@ -374,14 +374,16 @@ def test_all_long_running_containers_share_one_platform():
     t = cloud_map.target_architectures(g, {"has_kubernetes": True, "has_docker": True})
     assert t["platform"]["key"] == "kubernetes" and "Kubernetes" in t["platform"]["reason"]
     for cloud in cloud_map.CLOUDS:
-        rows = {r["component"]: r["service"] for r in t[cloud]["rows"]}
-        assert rows["vote"] == rows["result"] == rows["worker"] == t[cloud]["platform"]
+        rows = {r["component"]: r["service"] for r in t["clouds"][cloud]["rows"]}
+        assert rows["vote"] == rows["result"] == rows["worker"] == t["clouds"][cloud]["platform"]
     compose_only = graph_of({k: v for k, v in VOTING.items() if not k.startswith("k8s-")})
     t2 = cloud_map.target_architectures(compose_only, {"has_docker": True})
     assert t2["platform"]["key"] == "containers"
     for cloud in cloud_map.CLOUDS:
-        services = {r["service"].split(" (")[0] for r in t2[cloud]["rows"] if r["kind"] in ("service", "worker")}
-        assert services == {t2[cloud]["platform"]}, services
+        services = {
+            r["service"].split(" (")[0] for r in t2["clouds"][cloud]["rows"] if r["kind"] in ("service", "worker")
+        }
+        assert services == {t2["clouds"][cloud]["platform"]}, services
 
 
 # --- 5. SAM in sub-directories and the terraform-aws-vpc module -------------------------------------------
@@ -500,10 +502,10 @@ def test_sam_templates_in_subdirectories():
     roles = [x for x in g["nodes"] if x.get("equivalence") == "iam"]
     assert len(roles) == 1 and roles[0]["resource_count"] == 3
     t = cloud_map.target_architectures(g, {})
-    azure = {r["component"]: r["service"] for r in t["azure"]["rows"]}
+    azure = {r["component"]: r["service"] for r in t["clouds"]["azure"]["rows"]}
     assert azure["cognitouserpool"] == "Microsoft Entra External ID"
     assert azure[params[0]["id"]] == "Azure App Configuration"
-    assert t["platform"]["key"] == "serverless" and t["aws"]["platform"] == "AWS Lambda"
+    assert t["platform"]["key"] == "serverless" and t["clouds"]["aws"]["platform"] == "AWS Lambda"
 
 
 VPC_MAIN = """
@@ -596,7 +598,7 @@ def test_terraform_vpc_module_grouped_network_components():
     assert (net["igw"]["id"], vpc) in e and (net["flowlogs"]["id"], vpc) in e  # through local.vpc_id
     assert e[(net["nat"]["id"], net["igw"]["id"])]["kind"] == "depends_on"
     t = cloud_map.target_architectures(g, {})
-    gcp = {r["component"]: r["service"] for r in t["gcp"]["rows"]}
+    gcp = {r["component"]: r["service"] for r in t["clouds"]["gcp"]["rows"]}
     assert gcp[vpc] == "VPC network" and gcp[net["nat"]["id"]] == "Cloud NAT"
 
 

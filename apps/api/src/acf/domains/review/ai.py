@@ -10,6 +10,7 @@ import posixpath
 import re
 
 from acf.config import Settings
+from acf.domains.review import cloud_reco
 from acf.domains.review.analyzers import requirements as req_analyzer
 from acf.domains.review.analyzers.base import RawFinding, Snapshot
 from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, graph_digest, mapping_digest
@@ -86,7 +87,8 @@ THREE clouds (AWS, Azure, Google Cloud), even if the customer uses none of them 
 Return ONLY a JSON object:
 {"cloud_options": {"aws": OPTION, "azure": OPTION, "gcp": OPTION},
  "recommended_cloud": "aws"|"azure"|"gcp",
- "recommendation_reason": str (2-4 sentences)}
+ "recommendation_reason": str (2-4 sentences),
+ "override_justification": str (only when recommended_cloud differs from the deterministic recommendation)}
 OPTION = {"overview": str (2-3 sentences), "components": [{"name": str, "service": str, "why": str}] (max 8),
  "migration_steps": [str] (max 6), "strengths": [str] (max 4), "trade_offs": [str] (max 4),
  "relative_cost": {"level": "lower"|"similar"|"higher", "reasoning": str}}
@@ -94,9 +96,18 @@ Rules: use the deterministic service mapping as the starting point and name conc
 relative_cost compares this cloud with the other two for THIS workload; the customer currently uses only
 the clouds listed in clouds_detected (none if empty) — never claim otherwise; NEVER state prices, currency
 amounts or percentages of savings; only claim what the provided material supports. If the customer has a
-preferred cloud, still fill all three options; recommended_cloud is your honest pick."""
+preferred cloud, still fill all three options. A deterministic recommendation ranks the clouds from
+evidence signals with ids in [brackets]: recommended_cloud MUST equal its pick unless override_justification
+cites at least one signal id (e.g. [stack.dotnet]) of the cloud you pick and explains why it outweighs the
+ranking; if the customer is already invested in a cloud, keep it unless the evidence is strong. Relative cost
+levels are also computed deterministically from pricing models: use the given level per cloud and explain
+its drivers; do not invent different levels."""
 
 LEVELS = ("lower", "similar", "higher")
+# Deterministic ranking and cost levels travel inside the cloud digest (the background retry rebuilds
+# the digest from the stored profile), so validation can enforce them without extra state.
+DET_MARK = "Deterministic decision data (JSON): "
+_SIG_ID = re.compile(r"\[([a-z_]+\.[a-z0-9_]+)\]")
 _MONEY = re.compile(r"[$€£¥]\s?\d|\d[\d,.]*\s?(?:usd|eur|gbp|dollars?|euros?)\b|\d+(?:\.\d+)?\s?%", re.I)
 
 
@@ -116,8 +127,86 @@ def _strs(v: object, n: int) -> list[str]:
     return [c for c in (_clean(x, 400) for x in (v if isinstance(v, list) else [])[:n]) if c]
 
 
-def validate_cloud_options(data: dict, preferred: str | None) -> dict:
-    """Normalise the model's cloud-options output. Raises InvalidCloudOptions if unusable."""
+def det_payload(reco: object) -> dict | None:
+    """Compact deterministic data (pick, signal ids per cloud, cost levels) from profile.cloud_recommendation."""
+    if not isinstance(reco, dict) or reco.get("recommended") not in CLOUDS:
+        return None
+    signals = {
+        str(s.get("id")): str(s.get("cloud"))
+        for r in reco.get("ranked") or []
+        if isinstance(r, dict)
+        for s in r.get("signals") or []
+        if isinstance(s, dict)
+    }
+    costs = reco.get("relative_cost") if isinstance(reco.get("relative_cost"), dict) else {}
+    return {
+        "recommended": reco["recommended"],
+        "invested": [c for c in reco.get("invested") or [] if c in CLOUDS],
+        "confidence": reco.get("confidence"),
+        "reason": str(reco.get("reason") or "")[:600],
+        "signals": signals,
+        "costs": {
+            c: {"level": v.get("level"), "reasoning": str(v.get("reasoning") or "")[:900]}
+            for c, v in costs.items()
+            if c in CLOUDS and isinstance(v, dict) and v.get("level") in LEVELS
+        },
+    }
+
+
+def parse_det(digest_text: str) -> dict | None:
+    i = digest_text.rfind(DET_MARK)
+    if i < 0:
+        return None
+    try:
+        out = json.loads(digest_text[i + len(DET_MARK) :].strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+    return out if isinstance(out, dict) and out.get("recommended") in CLOUDS else None
+
+
+def _apply_det(out: dict, data: dict, det: dict) -> dict:
+    """Enforce the deterministic pick (unless a justified override) and the deterministic cost levels."""
+    rec = out["recommended_cloud"]
+    det_rec = det["recommended"]
+    signals = det.get("signals") if isinstance(det.get("signals"), dict) else {}
+    out["deterministic_recommendation"] = det_rec
+    if rec != det_rec:
+        why = _clean(data.get("override_justification"), 600)
+        cited = [s for s in _SIG_ID.findall(why) if signals.get(s) == rec]
+        invested = det.get("invested") or []
+        keeps_investment = det_rec in invested and rec not in invested
+        if cited and not keeps_investment:
+            out["recommendation_source"] = "ai_override"
+            out["override_justification"] = why
+        else:
+            out["recommended_cloud"] = det_rec
+            out["recommendation_reason"] = str(det.get("reason") or "") or out["recommendation_reason"]
+            out["recommendation_source"] = "deterministic"
+            out["override_rejected"] = (
+                f"AI suggested {CLOUD_LABEL[rec]} without citing evidence signals"
+                if not cited
+                else f"AI suggested {CLOUD_LABEL[rec]} but the product is already invested in {CLOUD_LABEL[det_rec]}"
+            )
+    else:
+        out["recommendation_source"] = "deterministic+ai"
+    for c, cost in (det.get("costs") or {}).items():
+        opt = out["cloud_options"].get(c)
+        if opt is None or not isinstance(cost, dict) or cost.get("level") not in LEVELS:
+            continue
+        ai_cost = opt.get("relative_cost") or {}
+        ai_note = ai_cost.get("reasoning") if ai_cost.get("level") == cost["level"] else ""
+        opt["relative_cost"] = {
+            "level": cost["level"],
+            "reasoning": _clean(cost.get("reasoning"), 900),
+            "source": "deterministic",
+            **({"ai_note": ai_note} if ai_note else {}),
+        }
+    return out
+
+
+def validate_cloud_options(data: dict, preferred: str | None, det: dict | None = None) -> dict:
+    """Normalise the model's cloud-options output. Raises InvalidCloudOptions if unusable. ``det`` (the
+    deterministic ranking and cost levels) overrides an unjustified pick and the cost levels."""
     raw = data.get("cloud_options")
     if not isinstance(raw, dict):
         raise InvalidCloudOptions("cloud_options missing")
@@ -149,20 +238,25 @@ def validate_cloud_options(data: dict, preferred: str | None) -> dict:
         }
     rec = str(data.get("recommended_cloud") or "").lower()
     if rec not in CLOUDS:
-        if preferred in CLOUDS:
+        if det is not None:
+            rec = det["recommended"]
+        elif preferred in CLOUDS:
             rec = preferred
         else:
             raise InvalidCloudOptions("recommended_cloud missing")
-    target = preferred if preferred in CLOUDS else rec
-    return {
+    out: dict = {
         "cloud_options": options,
         "recommended_cloud": rec,
         "recommendation_reason": _clean(data.get("recommendation_reason")),
-        # Backward compatibility for older report views: the option for the target cloud.
-        "target_architecture": {
-            k: v for k, v in options[target].items() if k in ("cloud", "overview", "components", "migration_steps")
-        },
     }
+    if det is not None:
+        out = _apply_det(out, data, det)
+    target = preferred if preferred in CLOUDS else out["recommended_cloud"]
+    # Backward compatibility for older report views: the option for the target cloud.
+    out["target_architecture"] = {
+        k: v for k, v in options[target].items() if k in ("cloud", "overview", "components", "migration_steps")
+    }
+    return out
 
 
 def cloud_digest(
@@ -184,11 +278,20 @@ def cloud_digest(
         "has_ci",
         "has_iac",
     )
+    reco = profile.get("cloud_recommendation")
     parts = [
         f"Product stage: {stage}. Customer's preferred cloud: {cloud or 'undecided'}.",
         "Stack: " + json.dumps({k: profile.get(k) for k in keep if k in profile}, default=str)[:800],
         "Deterministic service mapping:\n" + mapping_digest(mapping),
     ]
+    if isinstance(reco, dict):
+        parts.append(cloud_reco.digest(reco)[:1500])
+        costs = reco.get("relative_cost") if isinstance(reco.get("relative_cost"), dict) else {}
+        if costs:
+            parts.append(
+                "Deterministic relative cost: "
+                + "; ".join(f"{c}={costs[c].get('level')}" for c in CLOUDS if isinstance(costs.get(c), dict))
+            )
     if summary:
         parts.append("Review summary: " + str(summary)[:1200])
     for name, text in requirements[:2]:
@@ -196,7 +299,9 @@ def cloud_digest(
     rel = [f for f in prior if f.area in ("architecture", "cloud", "cost", "performance")][:15]
     if rel:
         parts.append("Relevant findings: " + "; ".join(f"[{f.severity}] {f.title}" for f in rel))
-    return "\n\n".join(parts)[:6000]
+    text = "\n\n".join(parts)[:6000]
+    det = det_payload(reco)
+    return text + ("\n\n" + DET_MARK + json.dumps(det, separators=(",", ":"), sort_keys=True) if det else "")
 
 
 ARCH_SYSTEM = """You are a principal cloud architect planning a migration of the customer's CURRENT
@@ -387,7 +492,8 @@ async def cloud_options(settings: Settings, digest_text: str, preferred: str | N
     """Second AI call. Never waits long on a rate limit: the caller schedules a background retry.
     All three clouds are discussed as targets here, so the current-cloud guard does not apply."""
     data, model = await complete_json(settings, CLOUD_SYSTEM, digest_text, max_tokens=3000)
-    return validate_cloud_options(data, preferred), model
+    # Guarded here so the background retry path (engine.retry_cloud_options) is covered too.
+    return guard_cloud_options(validate_cloud_options(data, preferred, parse_det(digest_text))), model
 
 
 def digest(

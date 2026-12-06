@@ -1,4 +1,5 @@
 /** Parses profile.cost (deterministic cost & efficiency analysis) and per-cloud pricing guidance. No prices. */
+import { targetClouds } from "@/lib/architecture";
 
 export type Impact = "low" | "medium" | "high";
 export type CostCloud = "aws" | "azure" | "gcp";
@@ -56,11 +57,11 @@ export function costView(profile: Record<string, unknown> | null | undefined): C
       };
     })
     .sort((a, b) => IMPACTS.indexOf(a.impact) - IMPACTS.indexOf(b.impact));
-  const targets = obj(profile?.target_architectures);
+  const clouds = targetClouds(profile?.target_architectures);
   const pricing = Object.fromEntries(
     COST_CLOUDS.map((c) => [
       c,
-      arr(obj(targets[c]).rows)
+      arr(obj(clouds[c]).rows)
         .map(obj)
         .filter((r) => str(r.pricing))
         .map((r) => ({ name: str(r.name), service: str(r.service), pricing: str(r.pricing) })),

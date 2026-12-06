@@ -28,10 +28,16 @@ export type TargetRow = {
   service: string;
   strategy: string;
   evidence: string[];
+  /** The component already runs on this cloud (service is its current name). */
+  existing?: boolean;
+  /** e.g. why a Next.js app is server-rendered. */
+  note?: string;
 };
 export type NarrativePhase = { name: string; components: { id: string; strategy: string; why: string }[] };
 export type ArchitectureView = {
   nodes: ArchNode[];
+  /** Requirements-only review: components are proposed from the requirement text, not detected in code. */
+  proposed: boolean;
   edges: ArchEdge[];
   auth: { approach: string; evidence: ArchEvidence[] }[];
   currentMermaid: string;
@@ -53,15 +59,29 @@ const arr = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 
 /** Normalise review.profile into a view model, or null when the review has no architecture graph. */
-export function architectureView(profile: Record<string, unknown>): ArchitectureView | null {
-  const graph = (profile.current_architecture ?? null) as Record<string, unknown> | null;
-  const nodes = arr<ArchNode>(graph?.nodes);
-  if (!nodes.length) return null;
-  const t = (profile.target_architectures ?? {}) as Record<string, unknown>;
-  const targets: ArchitectureView["targets"] = {};
+/** Per-cloud target blocks: new shape `{clouds: {aws, azure, gcp}, ...meta}` or older reviews with the
+ * cloud keys mixed into the top level next to metadata strings. */
+export function targetClouds(targets: unknown): Partial<Record<CloudKey, Record<string, unknown>>> {
+  const t = targets && typeof targets === "object" && !Array.isArray(targets) ? (targets as Record<string, unknown>) : {};
+  const src = (t.clouds && typeof t.clouds === "object" ? t.clouds : t) as Record<string, unknown>;
+  const out: Partial<Record<CloudKey, Record<string, unknown>>> = {};
   for (const k of CLOUD_KEYS) {
-    const v = t[k] as Record<string, unknown> | undefined;
-    if (v && str(v.mermaid)) targets[k] = { rows: arr<TargetRow>(v.rows), mermaid: str(v.mermaid), platform: str(v.platform) || null };
+    const v = src[k];
+    if (v && typeof v === "object" && !Array.isArray(v)) out[k] = v as Record<string, unknown>;
+  }
+  return out;
+}
+
+export function architectureView(profile: Record<string, unknown>): ArchitectureView | null {
+  const t = (profile.target_architectures ?? {}) as Record<string, unknown>;
+  const proposedRaw = t.basis === "requirements" ? ((t.proposed ?? null) as Record<string, unknown> | null) : null;
+  const graph = (profile.current_architecture ?? proposedRaw) as Record<string, unknown> | null;
+  const nodes = arr<ArchNode>(graph?.nodes).map((n) => ({ ...n, evidence: arr<ArchEvidence>(n.evidence), ports: arr<number>(n.ports) }));
+  if (!nodes.length) return null;
+  const proposed = !profile.current_architecture && !!proposedRaw;
+  const targets: ArchitectureView["targets"] = {};
+  for (const [k, v] of Object.entries(targetClouds(t)) as [CloudKey, Record<string, unknown>][]) {
+    if (str(v.mermaid)) targets[k] = { rows: arr<TargetRow>(v.rows), mermaid: str(v.mermaid), platform: str(v.platform) || null };
   }
   const n = (profile.architecture_narrative ?? null) as Record<string, unknown> | null;
   const known = new Set(nodes.map((x) => x.id));
@@ -74,10 +94,11 @@ export function architectureView(profile: Record<string, unknown>): Architecture
   for (const p of phases) for (const c of p.components) aiStrategies[c.id] ??= c.strategy;
   return {
     nodes,
+    proposed,
     aiStrategies,
     edges: arr<ArchEdge>(graph?.edges),
     auth: arr(graph?.auth),
-    currentMermaid: str(t.current_mermaid),
+    currentMermaid: proposed ? str(proposedRaw?.mermaid) : str(t.current_mermaid),
     platformReason: str((t.platform as Record<string, unknown> | undefined)?.reason) || null,
     jobs: arr<ArchJob>(graph?.jobs).map((j) => ({ ...j, evidence: arr<ArchEvidence>(j.evidence) })),
     tooling: arr<ArchTooling>(graph?.tooling).map((x) => ({ ...x, evidence: arr<ArchEvidence>(x.evidence) })),
@@ -111,6 +132,7 @@ export const STRATEGY_LABEL: Record<string, string> = {
   refactor: "Refactor",
   retain: "Retain",
   retire: "Retire",
+  new: "New (proposed)",
 };
 
 /** Visual style per component kind; colours are shared by the table badges and the Mermaid classes. */
@@ -162,7 +184,7 @@ export function styleMermaid(chart: string, nodes: Pick<ArchNode, "id" | "kind">
 }
 
 /** Target rows whose service is "current: <service>" are resources that already exist on that cloud. */
-export function existingResource(service: string): { existing: boolean; service: string } {
+export function existingResource(service: string, existing?: boolean): { existing: boolean; service: string } {
   const m = /^current:\s*(.*)$/i.exec(service ?? "");
-  return m ? { existing: true, service: m[1] } : { existing: false, service: service ?? "" };
+  return m ? { existing: true, service: m[1] } : { existing: !!existing, service: service ?? "" };
 }

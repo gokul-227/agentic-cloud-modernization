@@ -31,7 +31,46 @@ export type CloudView = {
   mapping: MappingRow[];
   /** Older reviews: a single AI architecture for one cloud, no side-by-side options. */
   legacy: (CloudOption & { cloud: string }) | null;
+  /** Rule-based ranking computed before AI (profile.cloud_recommendation); null on older reviews. */
+  ranking: Ranking | null;
+  /** "deterministic" | "deterministic+ai" | "ai_override" when known. */
+  source: string | null;
 };
+export type RankSignal = { id: string; cloud: CloudKey; category: string; weight: number; detail: string };
+export type CostLevel = { level: "lower" | "similar" | "higher"; reasoning: string };
+export type Ranking = {
+  recommended: CloudKey;
+  confidence: string;
+  invested: CloudKey[];
+  ranked: { cloud: CloudKey; score: number; signals: RankSignal[] }[];
+  notes: string[];
+  reason: string;
+  costs: Partial<Record<CloudKey, CostLevel>>;
+};
+
+const LEVELS = ["lower", "similar", "higher"];
+function rankingOf(raw: unknown): Ranking | null {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  if (!isKey(r.recommended)) return null;
+  const arr = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
+  const costsRaw = (r.relative_cost ?? {}) as Record<string, { level?: string; reasoning?: string }>;
+  const costs: Ranking["costs"] = {};
+  for (const k of CLOUD_KEYS) {
+    const c = costsRaw[k];
+    if (c && LEVELS.includes(String(c.level))) costs[k] = { level: c.level as CostLevel["level"], reasoning: String(c.reasoning ?? "") };
+  }
+  return {
+    recommended: r.recommended,
+    confidence: String(r.confidence ?? ""),
+    invested: arr<string>(r.invested).filter(isKey),
+    ranked: arr<{ cloud: unknown; score: unknown; signals: unknown }>(r.ranked)
+      .filter((x) => isKey(x.cloud))
+      .map((x) => ({ cloud: x.cloud as CloudKey, score: Number(x.score) || 0, signals: arr<RankSignal>(x.signals) })),
+    notes: arr<{ detail?: string }>(r.notes).map((n) => String(n.detail ?? "")).filter(Boolean),
+    reason: String(r.reason ?? ""),
+    costs,
+  };
+}
 
 const isKey = (v: unknown): v is CloudKey => typeof v === "string" && (CLOUD_KEYS as readonly string[]).includes(v);
 
@@ -44,7 +83,8 @@ export function cloudView(profile: Record<string, unknown>, targetCloud: string 
     const o = raw[k] as CloudOption | undefined;
     if (o && typeof o.overview === "string") options[k] = { ...o, components: o.components ?? [], migration_steps: o.migration_steps ?? [] };
   }
-  const recommended = isKey(ai.recommended_cloud) ? ai.recommended_cloud : null;
+  const ranking = rankingOf(profile.cloud_recommendation);
+  const recommended = isKey(ai.recommended_cloud) ? ai.recommended_cloud : (ranking?.recommended ?? null);
   const preferred = isKey(targetCloud) ? targetCloud : null;
   const mappingRaw = (profile.cloud_mapping as { rows?: MappingRow[] } | undefined)?.rows;
   const hasOptions = Object.keys(options).length > 0;
@@ -53,11 +93,18 @@ export function cloudView(profile: Record<string, unknown>, targetCloud: string 
   return {
     options,
     recommended,
-    reason: typeof ai.recommendation_reason === "string" && ai.recommendation_reason ? ai.recommendation_reason : null,
+    reason:
+      typeof ai.recommendation_reason === "string" && ai.recommendation_reason
+        ? ai.recommendation_reason
+        : !isKey(ai.recommended_cloud) && ranking?.reason
+          ? ranking.reason
+          : null,
     preferred,
     initial,
     mapping: Array.isArray(mappingRaw) ? mappingRaw : [],
     legacy,
+    ranking,
+    source: typeof ai.recommendation_source === "string" ? ai.recommendation_source : ranking && !isKey(ai.recommended_cloud) ? "deterministic" : null,
   };
 }
 

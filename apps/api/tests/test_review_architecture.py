@@ -204,19 +204,19 @@ def test_target_mapping_and_mermaid():
     g = architecture.extract(snap)
     t = cloud_map.target_architectures(g, inventory.profile(snap))
     assert t["source"] == "deterministic"
-    aws = {r["component"]: r for r in t["aws"]["rows"]}
+    aws = {r["component"]: r for r in t["clouds"]["aws"]["rows"]}
     assert "RDS" in aws["db"]["service"] and "ElastiCache" in aws["cache"]["service"]
     assert aws["stripe"]["strategy"] == "retain" and "Secrets Manager" in aws["stripe"]["service"]
-    gcp = {r["component"]: r for r in t["gcp"]["rows"]}
+    gcp = {r["component"]: r for r in t["clouds"]["gcp"]["rows"]}
     assert "Cloud SQL" in gcp["db"]["service"]
-    azure = {r["component"]: r for r in t["azure"]["rows"]}
+    azure = {r["component"]: r for r in t["clouds"]["azure"]["rows"]}
     assert "Container Apps" in azure["worker"]["service"]
     cur = t["current_mermaid"]
     assert cur.startswith("flowchart LR") and 'n_db[("db<br/>PostgreSQL")]' in cur
     assert "n_api -->|depends_on| n_db" in cur and "-.->|calls|" in cur
-    assert "Cloud SQL for PostgreSQL" in t["gcp"]["mermaid"]
+    assert "Cloud SQL for PostgreSQL" in t["clouds"]["gcp"]["mermaid"]
     for c in ("aws", "azure", "gcp"):
-        assert '"' not in t[c]["mermaid"].replace('["', "").replace('"]', "").replace('("', "").replace(
+        assert '"' not in t["clouds"][c]["mermaid"].replace('["', "").replace('"]', "").replace('("', "").replace(
             '")', ""
         ).replace('{{"', "").replace('"}}', "").replace('>"', "")
 

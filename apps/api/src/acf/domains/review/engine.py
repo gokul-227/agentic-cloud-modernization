@@ -21,7 +21,7 @@ from acf.api.deps import _bind
 from acf.config import Settings, get_settings
 from acf.db import sessionmaker
 from acf.domains.integrations import cloud as cloud_connector
-from acf.domains.review import ai, cloud_map
+from acf.domains.review import ai, cloud_map, cloud_reco
 from acf.domains.review.analyzers import (
     architecture,
     cost,
@@ -224,7 +224,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         profile["current_architecture"] = graph
         inventory.merge_graph(profile, graph)  # data stores from Compose / Kubernetes / IaC / code
         found += architecture.gaps(graph, snap)
-        profile["target_architectures"] = cloud_map.target_architectures(graph, profile)
+        profile["target_architectures"] = cloud_map.target_architectures(graph, profile, snap)
         found += await asyncio.to_thread(security.scan, snap)
         found += await asyncio.to_thread(security_flow.scan, snap)
         found += await asyncio.to_thread(infra.scan, snap)
@@ -265,8 +265,24 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         profile["requirements_engineering"] = list(engineering.values())
     mapping: list[dict[str, object]] = []
     if snap is not None or reqs:
-        mapping = cloud_map.service_mapping(profile, snap)
+        graph_cur = profile.get("current_architecture") if isinstance(profile.get("current_architecture"), dict) else {}
+        if snap is None:  # requirements only: proposed architecture per cloud from the requirement text
+            proposed = cloud_map.requirements_targets(reqs)
+            if proposed:
+                profile["target_architectures"] = proposed
+                cost.annotate_targets(proposed)
+                graph_cur = proposed["proposed"]  # type: ignore[assignment]
+        mapping = cloud_map.service_mapping(profile, snap, graph_cur)  # type: ignore[arg-type]
         profile["cloud_mapping"] = {"source": "deterministic", "rows": mapping}
+        reco = cloud_reco.recommend(profile, graph_cur, snap, reqs, cloud)  # type: ignore[arg-type]
+        reco["relative_cost"] = cost.relative_costs(
+            profile.get("target_architectures"),  # type: ignore[arg-type]
+            profile,
+            reco["invested"],
+            "\n".join(t for _, t in reqs),
+            stage,
+        )
+        profile["cloud_recommendation"] = reco
     extra: dict[str, object] = {}
     cloud_retry: object = None
     narrative_retry = review_retry = False
