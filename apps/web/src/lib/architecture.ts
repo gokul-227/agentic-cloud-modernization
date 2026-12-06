@@ -32,6 +32,8 @@ export type ArchitectureView = {
   targets: Partial<Record<CloudKey, { rows: TargetRow[]; mermaid: string }>>;
   narrative: { phases: NarrativePhase[]; risks: string[]; rationale: string; model?: string } | null;
   narrativeUnavailable: string | null;
+  /** Set when the API capped the graph; total is the number of components it detected. */
+  truncated: { shown: number; total: number } | null;
 };
 
 const arr = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
@@ -60,8 +62,18 @@ export function architectureView(profile: Record<string, unknown>): Architecture
     currentMermaid: str(t.current_mermaid),
     targets,
     narrative: phases.length ? { phases, risks: arr<string>(n?.risks), rationale: str(n?.rationale), model: str(n?.model) || undefined } : null,
+    truncated: graph?.truncated === true ? { shown: nodes.length, total: Math.max(nodes.length, Number(graph.total_nodes) || 0) } : null,
     narrativeUnavailable: n && !phases.length ? str(n.unavailable) || "no usable migration plan" : null,
   };
+}
+
+/** Visible notice for a capped graph, e.g. "Large repository: showing 40 of 63 detected components." */
+export function truncationNotice(view: ArchitectureView): string | null {
+  const t = view.truncated;
+  if (!t) return null;
+  return t.total > t.shown
+    ? `Large repository: showing ${t.shown} of ${t.total} detected components.`
+    : `Large repository: showing the first ${t.shown} detected components.`;
 }
 
 export const STRATEGY_LABEL: Record<string, string> = {

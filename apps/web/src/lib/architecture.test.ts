@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { architectureView } from "./architecture";
+import { architectureView, truncationNotice } from "./architecture";
 
 const graph = {
   nodes: [
@@ -42,5 +42,14 @@ describe("architectureView", () => {
     const v = architectureView({ current_architecture: graph, architecture_narrative: { origin: "ai", unavailable: "rate limited" } })!;
     expect(v.narrative).toBeNull();
     expect(v.narrativeUnavailable).toBe("rate limited");
+  });
+
+  it("exposes a truncation notice with the detected total", () => {
+    const big = architectureView({ current_architecture: { ...graph, truncated: true, total_nodes: 63 } })!;
+    expect(big.truncated).toEqual({ shown: 2, total: 63 });
+    expect(truncationNotice(big)).toBe("Large repository: showing 2 of 63 detected components.");
+    const old = architectureView({ current_architecture: { ...graph, truncated: true } })!;
+    expect(truncationNotice(old)).toBe("Large repository: showing the first 2 detected components.");
+    expect(truncationNotice(architectureView({ current_architecture: graph })!)).toBeNull();
   });
 });

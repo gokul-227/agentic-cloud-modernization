@@ -4,7 +4,7 @@ import clsx from "clsx";
 import { useState } from "react";
 import { MermaidDiagram } from "@/components/review/MermaidDiagram";
 import { Badge, Card } from "@/components/ui";
-import { STRATEGY_LABEL, type ArchitectureView } from "@/lib/architecture";
+import { STRATEGY_LABEL, truncationNotice, type ArchitectureView } from "@/lib/architecture";
 import { CLOUD_KEYS, CLOUD_NAME, type CloudKey } from "@/lib/cloudOptions";
 
 type Tab = "current" | CloudKey;
@@ -14,8 +14,14 @@ export function Architecture({ view }: { view: ArchitectureView }) {
   const target = tab === "current" ? null : view.targets[tab];
   const names = new Map(view.nodes.map((n) => [n.id, n.name]));
   const tabs: Tab[] = ["current", ...CLOUD_KEYS.filter((k) => view.targets[k])];
+  const notice = truncationNotice(view);
   return (
     <Card title="Architecture">
+      {notice && (
+        <p role="status" className="mb-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+          {notice}
+        </p>
+      )}
       <div role="tablist" aria-label="Architecture view" className="mb-4 flex gap-1 border-b border-slate-200 dark:border-slate-800">
         {tabs.map((k) => (
           <button

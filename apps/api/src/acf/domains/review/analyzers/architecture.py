@@ -28,6 +28,14 @@ from acf.domains.review.analyzers.base import RawFinding, Snapshot
 
 MAX_NODES = 40
 MAX_EDGES = 80
+# Deployment config other than Docker Compose (Kubernetes, Helm, IaC, serverless, PaaS platform files).
+DEPLOY_CONFIG = re.compile(
+    r"(^|/)(Chart\.yaml|kustomization\.ya?ml|[^/]+\.tf|[^/]+\.bicep|Pulumi(\.[\w-]+)?\.ya?ml|serverless\.ya?ml"
+    r"|template\.ya?ml|samconfig\.toml|cdk\.json|Procfile|fly\.toml|render\.yaml|app\.yaml|vercel\.json"
+    r"|netlify\.toml|railway\.json|[^/]+\.(cfn|cloudformation)\.(ya?ml|json))$"
+    r"|(^|/)(k8s|kubernetes|helm|charts|manifests|terraform|cloudformation)/[^/]+\.(ya?ml|json|tf)$",
+    re.I,
+)
 MAX_EVIDENCE = 6
 APP_KINDS = ("service", "frontend", "worker", "function", "cron")
 DATA_KINDS = ("database", "cache", "queue", "search", "storage")
@@ -176,6 +184,8 @@ class _Graph:
         self.jobs: list[dict[str, Any]] = []
         self.sources: set[str] = set()
         self.truncated = False
+        self.dropped_nodes: set[str] = set()
+        self.dropped_edges: set[tuple[str, str]] = set()
 
     def node(
         self, name: str, kind: str, tech: str, path: str, *, origin: str, root: str | None = None, **extra: Any
@@ -190,6 +200,7 @@ class _Graph:
             return nid
         if len(self.nodes) >= MAX_NODES:
             self.truncated = True
+            self.dropped_nodes.add(nid)
             return ""
         self.sources.add(path)
         self.nodes[nid] = {
@@ -243,6 +254,7 @@ class _Graph:
             return
         if len(self.edges) >= MAX_EDGES:
             self.truncated = True
+            self.dropped_edges.add(key)
             return
         self.edges[key] = {"source": src, "target": dst, "kind": kind, "basis": basis, "evidence": [{"path": path}]}
 
@@ -257,6 +269,8 @@ class _Graph:
             "jobs": self.jobs[:20],
             "sources": sorted(self.sources)[:60],
             "truncated": self.truncated,
+            "total_nodes": len(self.nodes) + len(self.dropped_nodes),
+            "total_edges": len(self.edges) + len(self.dropped_edges),
         }
 
 
@@ -753,15 +767,24 @@ def gaps(graph: dict[str, Any], snap: Snapshot) -> list[RawFinding]:
         if n["kind"] in ("database", "cache", "queue", "search") and n["origin"] in ("compose", "kubernetes")
     ]
     if self_hosted:
+        # Compose-only data services next to other deployment config are most likely a local-dev setup.
+        dev_only = all(n["origin"] == "compose" for n in self_hosted) and any(
+            DEPLOY_CONFIG.search(p) for p in snap.files
+        )
         out.append(
             RawFinding(
                 "architecture",
-                "medium",
+                "low" if dev_only else "medium",
                 "Data services run as single self-managed containers",
                 "These stateful services are defined as containers in the repository: "
                 + ", ".join(f"{n['name']} ({n['tech']})" for n in self_hosted[:6])
-                + ". Unless production uses something else, each is a single point of failure with manual patching, "
-                "failover and backups.",
+                + (
+                    ". Docker Compose here looks like a local-development setup because the repository also has other "
+                    "deployment configuration; confirm production uses managed data services, not these containers."
+                    if dev_only
+                    else ". Unless production uses something else, each is a single point of failure with manual "
+                    "patching, failover and backups."
+                ),
                 "Move them to the cloud's managed equivalents (see the target architecture) with multi-zone high availability.",
                 "arch.self-hosted-data",
                 _paths(self_hosted),

@@ -263,3 +263,36 @@ async def test_architecture_narrative_uses_compact_graph(monkeypatch):
     out = await ai.architecture_narrative(None, g)
     assert out["model"] == "m" and out["phases"][0]["components"][0]["id"] == "api"
     assert len(seen["user"]) <= 2500 and "api | service" in seen["user"]
+
+
+def _self_hosted(repo):
+    snap = load_zip(make_zip(repo))
+    return next(f for f in architecture.gaps(architecture.extract(snap), snap) if f.rule_id == "arch.self-hosted-data")
+
+
+def test_self_hosted_data_medium_when_compose_is_only_deployment():
+    f = _self_hosted(COMPOSE_REPO)
+    assert f.severity == "medium" and "local-development" not in f.description
+
+
+@pytest.mark.parametrize(
+    "extra",
+    ["fly.toml", "render.yaml", "Procfile", "infra/main.tf", "deploy/helm/Chart.yaml", "k8s/notes.yaml", "main.bicep"],
+)
+def test_self_hosted_data_low_when_other_deploy_config(extra):
+    f = _self_hosted({**COMPOSE_REPO, extra: "# deployment config\n"})
+    assert f.severity == "low" and "local-development" in f.description
+
+
+def test_truncated_graph_reports_totals():
+    services = "\n".join(f"  svc{i}:\n    image: example/app{i}\n    ports: ['{3000 + i}:80']" for i in range(55))
+    g = graph_of({"docker-compose.yml": f"services:\n{services}\n"})
+    assert g["truncated"] is True
+    assert len(g["nodes"]) == architecture.MAX_NODES
+    assert g["total_nodes"] == 55
+
+
+def test_small_graph_totals_match():
+    g = graph_of(COMPOSE_REPO)
+    assert g["truncated"] is False
+    assert g["total_nodes"] == len(g["nodes"]) and g["total_edges"] == len(g["edges"])
