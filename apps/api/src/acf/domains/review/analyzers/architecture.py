@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import tomllib
 from collections.abc import Iterable
 from typing import Any
 
@@ -27,8 +28,10 @@ import yaml
 from acf.domains.review.analyzers import arch_iac
 from acf.domains.review.analyzers.base import RawFinding, Snapshot
 
-MAX_NODES = 40
+MAX_NODES = 40  # shown in the report; extraction keeps more and prunes by connectivity in ``_Graph.out``
 MAX_EDGES = 80
+HARD_MAX_NODES = 400  # memory guard during extraction
+HARD_MAX_EDGES = 1500
 # Deployment config other than Docker Compose (Kubernetes, Helm, IaC, serverless, PaaS platform files).
 DEPLOY_CONFIG = re.compile(
     r"(^|/)(Chart\.yaml|kustomization\.ya?ml|[^/]+\.tf|[^/]+\.bicep|Pulumi(\.[\w-]+)?\.ya?ml|serverless\.ya?ml"
@@ -78,33 +81,93 @@ DEP_TECH: list[tuple[str, str, str, str]] = [
         "Object storage",
     ),
 ]
-# SaaS / external APIs detected from SDK dependencies or env var names.
-EXTERNALS: list[tuple[str, str]] = [
-    (r"stripe", "Stripe"),
-    (r"twilio", "Twilio"),
-    (r"sendgrid", "SendGrid"),
-    (r"mailgun", "Mailgun"),
-    (r"postmark", "Postmark"),
-    (r"openai", "OpenAI API"),
-    (r"anthropic", "Anthropic API"),
-    (r"auth0", "Auth0"),
-    (r"@clerk/|clerk_", "Clerk"),
-    (r"firebase", "Firebase"),
-    (r"supabase", "Supabase"),
-    (r"sentry", "Sentry"),
-    (r"datadog|dd-trace", "Datadog"),
-    (r"algolia", "Algolia"),
-    (r"segment|analytics-node", "Segment"),
-    (r"slack", "Slack API"),
-    (r"pusher", "Pusher"),
-    (r"plaid", "Plaid"),
-    (r"shopify", "Shopify API"),
-    (r"paypal", "PayPal"),
-    (r"github|octokit", "GitHub API"),
-    (r"googlemaps|google-maps|@googlemaps", "Google Maps API"),
-    (r"cloudinary", "Cloudinary"),
-    (r"mapbox", "Mapbox"),
+# SaaS / external APIs: (pattern over a dependency / import NAME, pattern over an env var NAME, label).
+# Only package names, env var names and outbound HTTP in code create these nodes; manifest metadata
+# (repository / homepage URLs, tarball dependencies, Go module paths of the project itself) never does.
+EXTERNALS: list[tuple[str, str, str]] = [
+    (r"stripe", r"stripe", "Stripe"),
+    (r"twilio", r"twilio", "Twilio"),
+    (r"sendgrid", r"sendgrid", "SendGrid"),
+    (r"mailgun", r"mailgun", "Mailgun"),
+    (r"postmark", r"postmark", "Postmark"),
+    (r"auth0", r"auth0", "Auth0"),
+    (r"clerk", r"clerk", "Clerk"),
+    (r"firebase", r"firebase", "Firebase"),
+    (r"supabase", r"supabase", "Supabase"),
+    (r"sentry", r"sentry", "Sentry"),
+    (r"datadog|dd-trace", r"datadog|^dd_", "Datadog"),
+    (r"algolia", r"algolia", "Algolia"),
+    (r"@segment/|analytics-node|segment-analytics", r"segment", "Segment"),
+    (r"@slack/|slack[-_]sdk|slack-go|slack-ruby|slack-api", r"slack", "Slack API"),
+    (r"pusher", r"pusher", "Pusher"),
+    (r"plaid", r"plaid", "Plaid"),
+    (r"shopify", r"shopify", "Shopify API"),
+    (r"paypal", r"paypal", "PayPal"),
+    (r"octokit|pygithub|go-github|github3\.py|@actions/github|ghapi", r"^github_(app|api|token|client)", "GitHub API"),
+    (r"googlemaps|google-maps|@googlemaps", r"google_?maps", "Google Maps API"),
+    (r"cloudinary", r"cloudinary", "Cloudinary"),
+    (r"mapbox", r"mapbox", "Mapbox"),
 ]
+# AI model APIs: (pattern over a dependency / import name, pattern over an env var NAME, label, home cloud).
+AI_SERVICES: list[tuple[str, str, str, str | None]] = [
+    (
+        r"^(@azure/openai|azure[-_.]ai[-_.]openai|azure\.ai\.openai)",
+        r"^AZURE_OPENAI",
+        "Azure OpenAI",
+        "azure",
+    ),
+    (
+        r"^(google[-_.]generativeai|google[-_.]genai|langchain[-_.]google[-_.]genai|@google/generative-ai|@google/genai"
+        r"|@langchain/google-genai|google\.golang\.org/genai|github\.com/google/generative-ai-go)",
+        r"^(GEMINI_|GOOGLE_GENAI|GOOGLE_AI_)",
+        "Gemini API",
+        "gcp",
+    ),
+    (
+        r"^(google[-_.]cloud[-_.]aiplatform|vertexai|langchain[-_.]google[-_.]vertexai|@google-cloud/vertexai"
+        r"|@langchain/google-vertexai|com\.google\.cloud:google-cloud-vertexai|cloud\.google\.com/go/vertexai"
+        r"|cloud\.google\.com/go/aiplatform|google\.cloud\.aiplatform)",
+        r"^VERTEX_?AI",
+        "Vertex AI",
+        "gcp",
+    ),
+    (
+        r"^(@aws-sdk/client-bedrock|langchain[-_.]aws|@langchain/aws|software\.amazon\.awssdk:bedrock"
+        r"|github\.com/aws/aws-sdk-go-v2/service/bedrock|awssdk\.bedrock)",
+        r"^BEDROCK_",
+        "Amazon Bedrock",
+        "aws",
+    ),
+    (
+        r"^(openai|@langchain/openai|langchain[-_.]openai|github\.com/openai/openai-go|github\.com/sashabaranov/go-openai"
+        r"|com\.openai:openai-java|@ai-sdk/openai)$",
+        r"^OPENAI_",
+        "OpenAI API",
+        None,
+    ),
+    (
+        r"^(anthropic|@anthropic-ai/sdk|langchain[-_.]anthropic|@langchain/anthropic|github\.com/anthropics/anthropic-sdk-go"
+        r"|@ai-sdk/anthropic)$",
+        r"^ANTHROPIC_",
+        "Anthropic API",
+        None,
+    ),
+]
+GRPC_DEPS = re.compile(
+    r"^(grpcio|grpcio-tools|grpc|@grpc/grpc-js|grpc-js|google\.golang\.org/grpc|io\.grpc:[\w-]+|grpc\.aspnetcore"
+    r"|grpc\.net\.client|grpc\.core|grpc-tools|tonic)$"
+)
+# Load generators, test harnesses and other non-production tooling (by component name / image).
+TOOLING_NAME = re.compile(
+    r"(^|[-_ .])(load[-_]?gen\w*|locust\w*|k6|sut|e2e|tests?|testing|smoke[-_]?tests?|jmeter|gatling|artillery"
+    r"|vegeta|perf[-_]?tests?|benchmarks?|integration[-_]tests?)([-_ .]|$)"
+)
+TOOLING_IMAGE = re.compile(r"locust|grafana/k6|loadimpact/k6|/k6\b|jmeter|gatling|artillery|vegeta|selenium|cypress")
+TOOLING_ROOT = re.compile(r"(^|/)(tests?|e2e|integration[-_]tests?|load[-_]?tests?|perf[-_]?tests?|testdata)(/|$)")
+TOOLING_FILES = ("locustfile.py", "k6.js", "artillery.yml", "artillery.yaml")
+# One-off jobs (seeders, migrations): listed as jobs, not long-running services.
+ONE_OFF_NAME = re.compile(r"(^|[-_])(seed\w*|migrat\w*|init|setup|bootstrap|fixtures?|loaddata|provision\w*)([-_]|$)")
+COMPOSE_TEST = re.compile(r"(^|/)(tests?|e2e|integration[-_]tests?|ci)/|[.\-_](test|tests|e2e|ci)\.ya?ml$")
 # Env var NAME prefixes -> (kind, tech, display) for data stores and queues.
 ENV_TECH: list[tuple[str, str, str, str]] = [
     (r"^(DATABASE_URL|POSTGRES_|PG(HOST|USER|DATABASE|PORT)\b)", "database", "PostgreSQL", "PostgreSQL"),
@@ -187,6 +250,8 @@ class _Graph:
         self.truncated = False
         self.dropped_nodes: set[str] = set()
         self.dropped_edges: set[tuple[str, str]] = set()
+        self.tooling: list[dict[str, Any]] = []
+        self.k8s_services: dict[str, str] = {}  # Kubernetes Service name -> workload node id
 
     def node(
         self, name: str, kind: str, tech: str, path: str, *, origin: str, root: str | None = None, **extra: Any
@@ -199,7 +264,7 @@ class _Graph:
                 if v is not None and n.get(k) in (None, [], False):
                     n[k] = v
             return nid
-        if len(self.nodes) >= MAX_NODES:
+        if len(self.nodes) >= HARD_MAX_NODES:
             self.truncated = True
             self.dropped_nodes.add(nid)
             return ""
@@ -253,7 +318,7 @@ class _Graph:
             if {"path": path} not in e["evidence"] and len(e["evidence"]) < MAX_EVIDENCE:
                 e["evidence"].append({"path": path})
             return
-        if len(self.edges) >= MAX_EDGES:
+        if len(self.edges) >= HARD_MAX_EDGES:
             self.truncated = True
             self.dropped_edges.add(key)
             return
@@ -262,17 +327,49 @@ class _Graph:
     def apps(self) -> list[dict[str, Any]]:
         return [n for n in self.nodes.values() if n["kind"] in APP_KINDS]
 
+    def remove(self, nid: str) -> dict[str, Any] | None:
+        n = self.nodes.pop(nid, None)
+        for key in [k for k in self.edges if nid in k]:
+            del self.edges[key]
+        return n
+
     def out(self) -> dict[str, Any]:
-        return {
-            "nodes": list(self.nodes.values()),
-            "edges": list(self.edges.values()),
+        """The graph, pruned to MAX_NODES / MAX_EDGES keeping the most connected components."""
+        total_nodes = len(self.nodes) + len(self.dropped_nodes)
+        total_edges = len(self.edges) + len(self.dropped_edges)
+        order = {nid: i for i, nid in enumerate(self.nodes)}
+        degree = dict.fromkeys(self.nodes, 0)
+        for s, t in self.edges:
+            degree[s] += 1
+            degree[t] += 1
+        ranked = sorted(self.nodes, key=lambda nid: (-degree[nid], order[nid]))
+        keep = set(ranked[:MAX_NODES])
+        edges = [e for k, e in self.edges.items() if k[0] in keep and k[1] in keep]
+        if len(edges) > MAX_EDGES:  # declared edges first, then edges between the busiest nodes
+            edges.sort(key=lambda e: (e["basis"] != "declared", -(degree[e["source"]] + degree[e["target"]])))
+            edges = edges[:MAX_EDGES]
+        nodes = [n for nid, n in self.nodes.items() if nid in keep]
+        truncated = self.truncated or len(nodes) < total_nodes or len(edges) < total_edges
+        out: dict[str, Any] = {
+            "nodes": nodes,
+            "edges": edges,
             "auth": list(self.auth.values()),
             "jobs": self.jobs[:20],
+            "tooling": self.tooling[:20],
             "sources": sorted(self.sources)[:60],
-            "truncated": self.truncated,
-            "total_nodes": len(self.nodes) + len(self.dropped_nodes),
-            "total_edges": len(self.edges) + len(self.dropped_edges),
+            "truncated": truncated,
+            "total_nodes": total_nodes,
+            "total_edges": total_edges,
         }
+        if truncated:
+            out["truncation"] = {
+                "rule": "most_connected",
+                "shown_nodes": len(nodes),
+                "shown_edges": len(edges),
+                "label": f"Showing the {len(nodes)} most connected of {total_nodes} components "
+                f"and {len(edges)} of {total_edges} connections",
+            }
+        return out
 
 
 def _dirname(path: str) -> str:
@@ -317,14 +414,66 @@ def _ports(value: Any) -> list[int]:
 # --- sources --------------------------------------------------------------------------------
 
 
-def _compose(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]]) -> None:
-    for f in snap.text_files():
-        base = posixpath.basename(f.path).lower()
-        if not re.fullmatch(r"(docker-)?compose(\.[\w-]+)?\.ya?ml", base):
-            continue
+def _env_pairs(value: Any) -> list[tuple[str, str | None]]:
+    """(name, literal value) pairs. Values are only used to resolve references to other components and
+    are never stored in the graph."""
+    out: list[tuple[str, str | None]] = []
+    if isinstance(value, dict):
+        out = [(str(k), str(v) if isinstance(v, str | int) else None) for k, v in value.items()]
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                k, _, v = item.partition("=")
+                out.append((k.strip(), v.strip() if v else None))
+            elif isinstance(item, dict) and item.get("name"):
+                v = item.get("value")
+                out.append((str(item["name"]), str(v) if isinstance(v, str | int) else None))
+    return out
+
+
+def _named_volumes(vols: Any) -> bool:
+    for v in vols if isinstance(vols, list) else []:
+        if isinstance(v, str) and not v.startswith((".", "/", "~", "$")) and ":" in v:
+            return True
+        if isinstance(v, dict) and v.get("type") == "volume" and v.get("source"):
+            return True
+    return False
+
+
+def _is_one_off(name: str, svc: dict[str, Any]) -> bool:
+    restart = str(svc.get("restart") or "").strip("\"'").lower()
+    if ONE_OFF_NAME.search(name.lower()) and (restart in ("no", "on-failure", "") or svc.get("profiles")):
+        return True
+    profiles = [str(p).lower() for p in svc.get("profiles") or [] if isinstance(svc.get("profiles"), list)]
+    return restart == "no" and any(ONE_OFF_NAME.search(p) for p in profiles)
+
+
+def _compose_order(path: str) -> tuple[int, int, int, str]:
+    base = posixpath.basename(path).lower()
+    main = re.fullmatch(r"(docker-)?compose\.ya?ml", base) is not None
+    return (bool(COMPOSE_TEST.search(path.lower())), path.count("/"), not main, path)
+
+
+EnvVal = tuple[str, str, str, str]  # (node id, env name, literal value, path)
+
+
+def _compose(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]], env_vals: list[EnvVal]) -> None:
+    files = [
+        f
+        for f in snap.text_files()
+        if re.fullmatch(
+            r"(docker-)?compose([.\-_][\w.-]+)?\.ya?ml|docker-stack\.ya?ml", posixpath.basename(f.path).lower()
+        )
+    ]
+    for f in sorted(files, key=lambda f: _compose_order(f.path)):
         docs = _load_yaml_docs(f.text or "")
         services = docs[0].get("services") if docs and isinstance(docs[0], dict) else None
         if not isinstance(services, dict):
+            continue
+        if COMPOSE_TEST.search(f.path.lower()):  # test / CI compose files never shape the production topology
+            for name, svc in services.items():
+                if isinstance(svc, dict) and _slug(str(name)) not in g.nodes:
+                    _tooling(g, str(name), "Test harness (test Compose file)", f.path)
             continue
         ids: dict[str, str] = {}
         for name, svc in services.items():
@@ -333,11 +482,15 @@ def _compose(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]]) ->
             image = str(svc.get("image") or "")
             if image and DEV_ONLY_IMAGES.search(image.lower()):
                 continue
+            if _is_one_off(str(name), svc):
+                if not any(j["name"] == str(name) for j in g.jobs):
+                    g.jobs.append({"name": str(name), "kind": "One-off job (Compose)", "evidence": [{"path": f.path}]})
+                continue
             build = svc.get("build")
             cls = _classify_image(image) if image and not build else None
             if cls:
                 kind, tech = cls
-                existing = g.find_tech(kind, tech)
+                existing = _slug(str(name)) if _slug(str(name)) in g.nodes else g.find_tech(kind, tech)
                 nid = existing or g.node(str(name), kind, tech, f.path, origin="compose")
                 if existing:
                     g._ev(g.nodes[existing], f.path)
@@ -352,6 +505,8 @@ def _compose(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]]) ->
                 if re.search(r"\bbeat\b|cron|schedul", f"{name} {cmd}"):
                     kind = "cron"
                 nid = g.node(str(name), kind, image or "Application container", f.path, origin="compose", root=root)
+                if nid and image and g.nodes[nid].get("image") is None:
+                    g.nodes[nid]["image"] = image[:120]
             if not nid:
                 continue
             ids[str(name)] = nid
@@ -361,12 +516,14 @@ def _compose(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]]) ->
             deploy = svc.get("deploy") if isinstance(svc.get("deploy"), dict) else {}
             if isinstance(deploy.get("replicas"), int):
                 n["replicas"] = deploy["replicas"]
-            vols = svc.get("volumes") or []
-            named = [v for v in vols if isinstance(v, str) and not v.startswith((".", "/", "~", "$"))]
-            if named and n["kind"] in APP_KINDS:
+            if _named_volumes(svc.get("volumes")):
                 n["stateful"] = True
-            for env in _env_names(svc.get("environment")):
+                if n["kind"] not in APP_KINDS:
+                    n["persistent_volume"] = True
+            for env, val in _env_pairs(svc.get("environment")):
                 env_refs.append((nid, env, f.path))
+                if val:
+                    env_vals.append((nid, env, val, f.path))
         for name, svc in services.items():
             if not isinstance(svc, dict) or str(name) not in ids:
                 continue
@@ -380,10 +537,17 @@ def _compose(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]]) ->
                     g.edge(ids[str(name)], ids[target], "depends_on", "declared", f.path)
 
 
-def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]]) -> bool:
+def _tooling(g: _Graph, name: str, reason: str, path: str) -> None:
+    if not any(t["name"] == name for t in g.tooling):
+        g.tooling.append({"name": name[:80], "kind": "tooling", "reason": reason, "evidence": [{"path": path}]})
+
+
+def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]], env_vals: list[EnvVal]) -> bool:
     hpa: set[str] = set()
     found = False
     ingresses: list[tuple[str, list[str]]] = []
+    k8s_services: list[tuple[str, dict[str, Any]]] = []
+    pod_labels: list[tuple[str, dict[str, Any]]] = []
     for f in snap.text_files():
         if not f.path.endswith((".yml", ".yaml")) or "kind:" not in (f.text or ""):
             continue
@@ -397,6 +561,10 @@ def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]])
             if kind == "HorizontalPodAutoscaler":
                 ref = spec.get("scaleTargetRef") if isinstance(spec.get("scaleTargetRef"), dict) else {}
                 hpa.add(_slug(str(ref.get("name") or "")))
+                continue
+            if kind == "Service":
+                sel = spec.get("selector") if isinstance(spec.get("selector"), dict) else {}
+                k8s_services.append((name, sel))
                 continue
             if kind == "Ingress":
                 backends = re.findall(
@@ -419,6 +587,10 @@ def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]])
             containers = [c for c in pspec.get("containers") or [] if isinstance(c, dict)]
             image = str(containers[0].get("image") or "") if containers else ""
             cls = _classify_image(image) if image else None
+            if kind == "Job" and not cls:  # one-off Job (migration, seed): a job, not a long-running component
+                if not any(j["name"] == name for j in g.jobs):
+                    g.jobs.append({"name": name, "kind": "Kubernetes Job", "evidence": [{"path": f.path}]})
+                continue
             if cls:
                 nid = g.node(name, cls[0], cls[1], f.path, origin="kubernetes")
             else:
@@ -440,17 +612,29 @@ def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]])
             if not nid:
                 continue
             n = g.nodes[nid]
+            if image and not cls and n.get("image") is None:
+                n["image"] = image[:120]
+            meta_t = template.get("metadata") if isinstance(template.get("metadata"), dict) else {}
+            if isinstance(meta_t.get("labels"), dict):
+                pod_labels.append((nid, meta_t["labels"]))
             if kind in ("Deployment", "StatefulSet"):
                 n["replicas"] = spec.get("replicas") if isinstance(spec.get("replicas"), int) else 1
-            n["healthcheck"] = any(c.get("readinessProbe") or c.get("livenessProbe") for c in containers)
+            n["healthcheck"] = any(c.get("readinessProbe") or c.get("livenessProbe") for c in containers) or bool(
+                n.get("healthcheck")
+            )
             for c in containers:
                 n["ports"] = sorted({*n["ports"], *_ports(c.get("ports"))})
-                for env in _env_names(c.get("env")):
+                for env, val in _env_pairs(c.get("env")):
                     env_refs.append((nid, env, f.path))
-            if n["kind"] in APP_KINDS and (
-                kind == "StatefulSet" or "persistentVolumeClaim" in str(pspec.get("volumes") or "")
-            ):
+                    if val:
+                        env_vals.append((nid, env, val, f.path))
+            if kind == "StatefulSet" or "persistentVolumeClaim" in str(pspec.get("volumes") or ""):
                 n["stateful"] = True
+    for svc_name, sel in k8s_services:
+        for nid, labels in pod_labels:
+            if sel and all(labels.get(k) == v for k, v in sel.items()):
+                g.k8s_services.setdefault(_slug(svc_name), nid)
+                break
     for nid in hpa:
         if nid in g.nodes:
             g.nodes[nid]["autoscaled"] = True
@@ -549,26 +733,96 @@ def _procfile(g: _Graph, snap: Snapshot) -> None:
             g.node(ptype, kind, "Procfile process", f.path, origin="procfile", root=_dirname(f.path))
 
 
-def _dockerfiles(g: _Graph, snap: Snapshot) -> None:
+# Docker base image -> language / runtime. First matching FROM wins (build stages usually name the toolchain).
+BASE_IMAGE_LANG: list[tuple[str, str]] = [
+    (r"(^|/)(golang|go)(:|$)|tinygo", "Go"),
+    (r"(^|/)(node|bun|deno)(:|$)", "Node.js"),
+    (r"(^|/)(python|pypy)(:|$)|/python\d|uv:|miniconda|anaconda", "Python"),
+    (r"temurin|openjdk|(^|/)(maven|gradle|amazoncorretto|corretto|jdk|jre|ibm-semeru\w*|sapmachine)(:|$)", "Java"),
+    (r"mcr\.microsoft\.com/dotnet|(^|/)dotnet", ".NET (C#)"),
+    (r"(^|/)ruby(:|$)", "Ruby"),
+    (r"(^|/)php(:|$)|php-fpm", "PHP"),
+    (r"(^|/)rust(:|$)", "Rust"),
+    (r"(^|/)elixir(:|$)", "Elixir"),
+]
+MANIFEST_LANG: list[tuple[str, str]] = [
+    (r"go\.mod$", "Go"),
+    (r"package\.json$", "Node.js"),
+    (r"requirements[\w.-]*\.(txt|in)$|pyproject\.toml$|pipfile$|setup\.py$", "Python"),
+    (r"pom\.xml$|build\.gradle(\.kts)?$", "Java"),
+    (r"\.csproj$|\.sln$", ".NET (C#)"),
+    (r"gemfile$", "Ruby"),
+    (r"composer\.json$", "PHP"),
+    (r"cargo\.toml$", "Rust"),
+]
+GENERIC_TECH = ("Application container", "Container image", "Procfile process", "Application")
+
+
+def _base_language(dockerfile: str) -> str | None:
+    stages: set[str] = set()
+    for m in re.finditer(r"(?mi)^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", dockerfile):
+        image = m.group(1).lower()
+        if image not in stages:
+            for pat, lang in BASE_IMAGE_LANG:
+                if re.search(pat, image.split("@")[0]):
+                    return lang
+        if m.group(2):
+            stages.add(m.group(2).lower())
+    return None
+
+
+def _link_roots(g: _Graph, snap: Snapshot) -> None:
+    """Give orchestrator-defined components (Kubernetes, Helm, Compose images) a source directory: the
+    directory whose name matches the component or its image and that holds a Dockerfile or manifest."""
+    dirs: set[str] = set()
     for f in snap.text_files():
+        base = posixpath.basename(f.path).lower()
+        if base.startswith("dockerfile") or base in MANIFESTS or base.endswith(".csproj"):
+            dirs.add(_dirname(f.path))
+    for n in g.apps():
+        if n.get("root") is not None:
+            continue
+        keys = {_slug(n["name"])}
+        image = str(n.get("image") or "")
+        if image:
+            keys.add(_slug(image.split("@")[0].rsplit("/", 1)[-1].split(":")[0]))
+        best: str | None = None
+        for d in dirs:
+            parts = d.split("/")
+            for i, part in enumerate(parts):
+                if _slug(part) in keys and not TOOLING_ROOT.search("/".join(parts[: i + 1]) + "/"):
+                    cand = "/".join(parts[: i + 1])
+                    if best is None or (cand.count("/"), cand) < (best.count("/"), best):
+                        best = cand
+                    break
+        if best:
+            n["root"] = best
+
+
+def _dockerfiles(g: _Graph, snap: Snapshot) -> None:
+    for f in sorted(snap.text_files(), key=lambda f: f.path):
         if not posixpath.basename(f.path).lower().startswith("dockerfile"):
             continue
         root = _dirname(f.path)
         text = f.text or ""
         ports = [int(p) for p in re.findall(r"(?mi)^\s*EXPOSE\s+(\d+)", text)]
-        target = next((n for n in g.apps() if n.get("root") == root), None)
-        if target is None and not g.apps():
+        targets = [n for n in g.apps() if n.get("root") == root]
+        if not targets:
+            targets = [g.nodes[o] for o in _owner(g, f.path) if g.nodes[o].get("root") not in (None, ".")]
+        if not targets and not g.apps():
             name = "app" if root == "." else posixpath.basename(root)
             nid = g.node(name, "service", "Application container", f.path, origin="dockerfile", root=root)
-            target = g.nodes.get(nid)
-        if target is None:
-            continue
-        g._ev(target, f.path)
-        target["ports"] = sorted({*target["ports"], *ports})
-        if re.search(r"(?mi)^\s*HEALTHCHECK\s+(?!NONE)", text):
-            target["healthcheck"] = True
-        elif target.get("healthcheck") is None:
-            target["healthcheck"] = False
+            targets = [g.nodes[nid]] if nid else []
+        lang = _base_language(text)
+        for target in targets:
+            g._ev(target, f.path)
+            target["ports"] = sorted({*target["ports"], *ports})
+            if lang and not target.get("language"):
+                target["language"] = lang
+            if re.search(r"(?mi)^\s*HEALTHCHECK\s+(?!NONE)", text):
+                target["healthcheck"] = True
+            elif target.get("healthcheck") is None:
+                target["healthcheck"] = False
 
 
 def _workspaces(g: _Graph, snap: Snapshot) -> None:
@@ -610,6 +864,7 @@ def _tech_of(manifest: str) -> str:
         (r"(?m)^\s*\"?flask", "Flask"),
         (r"spring-boot", "Spring Boot"),
         (r"gin-gonic", "Gin"),
+        (r"Microsoft\.AspNetCore|Grpc\.AspNetCore|Sdk=\"Microsoft\.NET\.Sdk\.Web\"", "ASP.NET Core"),
     ):
         if re.search(pat, manifest, re.I):
             return label
@@ -637,38 +892,143 @@ def _owner(g: _Graph, path: str) -> list[str]:
     return [n["id"] for n in matches if (len(str(n["root"]).split("/")) if n["root"] != "." else 0) == depth]
 
 
+def _ai_node(g: _Graph, label: str, cloud: str | None, path: str, origin: str) -> str:
+    return g.node(label, "ai", f"{label} (AI model API)", path, origin=origin, ai_provider=cloud)
+
+
 def _env_to_node(g: _Graph, src: str, env: str, path: str) -> None:
     name = env.upper()
     for pat, kind, tech, display in ENV_TECH:
         if re.search(pat, name):
             g.edge(src, g.data(kind, tech, display, path, env), "uses", "inferred", path)
             return
-    for pat, label in EXTERNALS:
-        if re.search(pat, name.lower()) and re.search(r"_(KEY|TOKEN|SECRET|URL|ID|DSN|SID)", name):
+    for _dep, env_pat, label, cloud in AI_SERVICES:
+        if re.search(env_pat, name):
+            g.edge(src, _ai_node(g, label, cloud, path, "env"), "calls", "inferred", path)
+            return
+    for _dep, env_pat, label in EXTERNALS:
+        if re.search(env_pat, name.lower()) and re.search(r"_(KEY|TOKEN|SECRET|URL|ID|DSN|SID)", name):
             ext = g.node(label, "external", "SaaS API", path, origin="env")
             g.edge(src, ext, "calls", "inferred", path)
             return
 
 
+def _toml_names(text: str) -> list[str]:
+    try:
+        doc = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return []
+    out: list[str] = []
+    project = doc.get("project") if isinstance(doc.get("project"), dict) else {}
+    specs = list(project.get("dependencies") or [])
+    for extra in (project.get("optional-dependencies") or {}).values():
+        specs += list(extra or [])
+    out += [re.split(r"[\s<>=!~;\[(]", str(x), maxsplit=1)[0] for x in specs]
+    tool = doc.get("tool") if isinstance(doc.get("tool"), dict) else {}
+    poetry = tool.get("poetry") if isinstance(tool.get("poetry"), dict) else {}
+    for key in ("dependencies", "dev-dependencies"):
+        out += list(poetry[key].keys()) if isinstance(poetry.get(key), dict) else []
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):  # Cargo.toml
+        out += list(doc[key].keys()) if isinstance(doc.get(key), dict) else []
+    return out
+
+
+def dependency_names(path: str, text: str) -> list[str]:
+    """Package NAMES declared in a dependency manifest (lower case). Repository, homepage, bugs and tarball
+    URLs and the project's own module path are never returned."""
+    base = posixpath.basename(path).lower()
+    names: list[str] = []
+    if base in ("package.json", "composer.json"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return []
+        if isinstance(doc, dict):
+            for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "require"):
+                if isinstance(doc.get(key), dict):
+                    names += [str(k) for k in doc[key]]
+    elif base.startswith("requirements") or base == "pipfile":
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line or line.startswith(("-", "[")) or "://" in line:
+                continue
+            names.append(re.split(r"[\s<>=!~;\[(]", line, maxsplit=1)[0])
+    elif base in ("pyproject.toml", "cargo.toml"):
+        names = _toml_names(text)
+    elif base == "go.mod":
+        for m in re.finditer(r"(?m)^(?:require\s+)?\s*([a-z0-9.-]+\.[a-z]{2,}/[\w./-]+)\s+v\d", text):
+            names.append(m.group(1))
+    elif base == "pom.xml":
+        for dep in re.findall(r"<dependency>(.*?)</dependency>", text, re.S):
+            gid = re.search(r"<groupId>\s*([^<\s]+)", dep)
+            aid = re.search(r"<artifactId>\s*([^<\s]+)", dep)
+            if aid:
+                names.append(f"{gid.group(1) if gid else ''}:{aid.group(1)}".lstrip(":"))
+    elif base.startswith("build.gradle"):
+        for m in re.finditer(
+            r"(?m)^\s*(?:implementation|api|compileOnly|runtimeOnly|testImplementation|compile|annotationProcessor)"
+            r"\s*\(?\s*[\"']([\w.-]+):([\w.-]+)",
+            text,
+        ):
+            names.append(f"{m.group(1)}:{m.group(2)}")
+    elif base == "gemfile":
+        names = re.findall(r"""(?m)^\s*gem\s+["']([\w.-]+)["']""", text)
+    elif base.endswith(".csproj"):
+        names = re.findall(r"""<PackageReference\s+Include=["']([\w.-]+)["']""", text)
+    return [n.lower() for n in names if n][:500]
+
+
+def _match_name(pat: str, name: str) -> bool:
+    """SDK pattern against one package name, anchored to name segment boundaries."""
+    if pat.startswith("^"):
+        return re.search(pat, name) is not None
+    # Go module / Maven coordinates: drop the code-hosting host so a hosting domain never means its API.
+    short = re.sub(r"^(github\.com|gitlab\.com|bitbucket\.org|golang\.org/x)/", "", name)
+    return re.search(rf"(?:^|[/@:._-])(?:{pat})", short) is not None
+
+
+def _is_manifest(path: str) -> bool:
+    base = posixpath.basename(path).lower()
+    return (
+        base in MANIFESTS
+        or base.endswith(".csproj")
+        or re.fullmatch(r"requirements[\w.-]*\.(txt|in)", base) is not None
+    )
+
+
 def _dependencies(g: _Graph, snap: Snapshot) -> None:
     primary = g.apps()[0]["id"] if g.apps() else ""
     for f in snap.text_files():
-        if posixpath.basename(f.path).lower() not in MANIFESTS:
+        if not _is_manifest(f.path):
             continue
         text = (f.text or "").lower()
         owners = _owner(g, f.path) or ([primary] if primary and f.path.count("/") == 0 else [])
+        base = posixpath.basename(f.path).lower()
+        if base.endswith(".txt") and snap.get(f.path[: -len(".txt")] + ".in") is not None:
+            continue  # pip-compiled lock file: the direct dependencies live in requirements.in
+        names = dependency_names(f.path, f.text or "")
         for o in owners:
-            if g.nodes[o]["tech"] in ("Application container", "Procfile process", "Application"):
-                tech = _tech_of(f.text or "")
-                if tech != "Application":
-                    g.nodes[o]["tech"] = tech
+            n = g.nodes[o]
+            tech = _tech_of(f.text or "")
+            if tech != "Application" and not n.get("framework"):
+                n["framework"] = tech
+            for pat, lang in MANIFEST_LANG:
+                if re.search(pat, f.path.lower()) and not n.get("manifest_language"):
+                    n["manifest_language"] = lang
+            if any(GRPC_DEPS.match(x) for x in names):
+                n["protocol"] = "gRPC"
         for pat, kind, tech, display in DEP_TECH:
             if re.search(pat, text):
                 nid = g.data(kind, tech, display, f.path)
                 for o in owners:
                     g.edge(o, nid, "uses", "inferred", f.path)
-        for pat, label in EXTERNALS:
-            if re.search(rf"[\"'\s/@]{pat}|^{pat}", text, re.M):
+        for dep_pat, _env, label, cloud in AI_SERVICES:
+            if any(_match_name(dep_pat, x) for x in names):
+                nid = _ai_node(g, label, cloud, f.path, "dependency")
+                for o in owners:
+                    g.edge(o, nid, "calls", "inferred", f.path)
+        for dep_pat, _env, label in EXTERNALS:
+            if any(_match_name(dep_pat, x) for x in names):
                 nid = g.node(label, "external", "SaaS API", f.path, origin="dependency")
                 for o in owners:
                     g.edge(o, nid, "calls", "inferred", f.path)
@@ -698,6 +1058,109 @@ def _env_files(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]]) 
             _env_to_node(g, src, env, path)
 
 
+ENV_ADDR_NAME = re.compile(
+    r"(ADDR|ADDRESS|HOST|HOSTNAME|URL|URI|ENDPOINT|SERVICE|SERVER|DSN|TARGET|UPSTREAM|BACKEND|API)S?$"
+)
+HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
+
+
+def _host_of(value: str) -> tuple[str, bool] | None:
+    """Host name in an env value like ``svc:3550``, ``http://svc/api`` or ``redis://user@svc:6379/0``; the
+    flag tells whether the value carried a scheme or a port (a strong sign it is an address)."""
+    v = value.strip().strip("\"'").lower()
+    if not v or "${" in v or "{{" in v or " " in v:
+        return None
+    strong = "://" in v
+    v = v.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0].split(",", 1)[0]
+    v = v.rsplit("@", 1)[-1]
+    host, _, port = v.partition(":")
+    if port:
+        if not port.isdigit():
+            return None
+        strong = True
+    if not HOST_RE.fullmatch(host):
+        return None
+    m = re.match(r"^([a-z0-9-]+)(\.[a-z0-9-]+)?\.svc(\.cluster\.local)?$", host)
+    if m:
+        return m.group(1), True
+    return host, strong
+
+
+def _service_edges(g: _Graph, env_vals: list[EnvVal]) -> None:
+    """Edges from env values that point at another component, e.g. ``CART_SERVICE_ADDR=cartservice:7070``.
+    Values are matched against component / Kubernetes Service / Compose service names and then dropped."""
+    hosts: dict[str, str] = {}
+    for nid, n in g.nodes.items():
+        hosts.setdefault(nid, nid)
+        hosts.setdefault(_slug(str(n["name"])), nid)
+    for svc, nid in g.k8s_services.items():
+        hosts.setdefault(svc, nid)
+    for src, env, val, path in env_vals:
+        parsed = _host_of(val)
+        if src not in g.nodes or parsed is None:
+            continue
+        host, strong = parsed
+        if not strong and not ENV_ADDR_NAME.search(env.upper()):
+            continue
+        dst = hosts.get(_slug(host)) if "." not in host else None
+        if not dst or dst == src or dst not in g.nodes:
+            continue
+        g.edge(src, dst, "uses" if g.nodes[dst]["kind"] in DATA_KINDS else "calls", "declared", path)
+        e = g.edges.get((src, dst))
+        if e is not None:
+            for ev in e["evidence"]:
+                if ev.get("path") == path and "env" not in ev:
+                    ev["env"] = env  # the variable NAME only; its value is never stored
+                    break
+            if g.nodes[dst].get("protocol") == "gRPC":
+                e["protocol"] = "gRPC"
+
+
+def _finalize_tech(g: _Graph, snap: Snapshot) -> None:
+    """Per-component language / framework / protocol from the component's own directory."""
+    protos = [f.path for f in snap.text_files() if f.path.endswith(".proto")]
+    for n in g.apps():
+        root = n.get("root")
+        lang = n.get("language") or n.get("manifest_language")
+        if root not in (None, ".") and any(_under(p, root) for p in protos):
+            n["protocol"] = "gRPC"
+        if lang:
+            n["language"] = lang
+        n.pop("manifest_language", None)
+        tech = str(n.get("tech") or "")
+        generic = tech in GENERIC_TECH or tech == n.get("image") or tech == n["name"]
+        label = n.get("framework") or lang
+        if generic and label:
+            n["tech"] = f"{label} (gRPC)" if n.get("protocol") == "gRPC" else str(label)
+    for e in g.edges.values():
+        if e["kind"] == "calls" and g.nodes.get(e["target"], {}).get("protocol") == "gRPC":
+            e["protocol"] = "gRPC"
+
+
+def _is_tooling(snap: Snapshot, n: dict[str, Any]) -> str | None:
+    name = str(n["name"]).lower()
+    if TOOLING_NAME.search(name):
+        return "Load generator / test tool (by name)"
+    if TOOLING_IMAGE.search(str(n.get("image") or n.get("tech") or "").lower()):
+        return "Load generator / test tool (by image)"
+    root = n.get("root")
+    if root not in (None, ".", ""):
+        if TOOLING_ROOT.search(str(root) + "/"):
+            return "Lives in a test directory"
+        if any(snap.get(f"{root}/{x}") is not None for x in TOOLING_FILES):
+            return "Load-test script (locust / k6 / artillery)"
+    return None
+
+
+def _split_tooling(g: _Graph, snap: Snapshot) -> None:
+    """Load generators and test harnesses are not part of the production (target) architecture."""
+    for n in list(g.apps()):
+        reason = _is_tooling(snap, n)
+        if reason:
+            g.remove(n["id"])
+            _tooling(g, str(n["name"]), reason, n["evidence"][0]["path"])
+
+
 def _frontend_edges(g: _Graph) -> None:
     fronts = [n for n in g.apps() if n["kind"] == "frontend"]
     backs = [n for n in g.apps() if n["kind"] == "service"]
@@ -709,19 +1172,24 @@ def _frontend_edges(g: _Graph) -> None:
 def extract(snap: Snapshot) -> dict[str, Any]:
     g = _Graph()
     env_refs: list[tuple[str, str, str]] = []
-    _compose(g, snap, env_refs)
-    _kubernetes(g, snap, env_refs)
+    env_vals: list[EnvVal] = []
+    _compose(g, snap, env_refs, env_vals)
+    _kubernetes(g, snap, env_refs, env_vals)
     from acf.domains.review.analyzers import arch_helm  # local import: arch_helm reuses helpers from here
 
-    arch_helm.extract_into(g, snap, env_refs)
+    arch_helm.extract_into(g, snap, env_refs, env_vals)
     _serverless(g, snap)
     arch_iac.merge(g, snap)  # Terraform / CloudFormation / Bicep / ARM / Pulumi resources
     _procfile(g, snap)
     _workspaces(g, snap)
+    _link_roots(g, snap)
     _dockerfiles(g, snap)
     _root_app(g, snap)
     _dependencies(g, snap)
     _env_files(g, snap, env_refs)
+    _service_edges(g, env_vals)
+    _finalize_tech(g, snap)
+    _split_tooling(g, snap)
     _frontend_edges(g)
     from acf.domains.review.analyzers import arch_code  # local import: arch_code imports this module
 

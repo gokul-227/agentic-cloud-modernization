@@ -185,7 +185,7 @@ COMPONENT_SERVICES: dict[str, dict[str, str]] = {
     "worker": {
         "aws": "Amazon ECS on AWS Fargate (worker service)",
         "azure": "Azure Container Apps (queue-scaled)",
-        "gcp": "Cloud Run worker pools (or GKE Autopilot)",
+        "gcp": "Cloud Run (worker pools)",
     },
     "ingress": {
         "aws": "Application Load Balancer / Amazon API Gateway",
@@ -263,6 +263,41 @@ IAC_EQUIVALENTS: dict[str, dict[str, str]] = {
         "azure": "Logic Apps / Functions timer trigger",
         "gcp": "Cloud Scheduler",
     },
+    "identity": {
+        "aws": "Amazon Cognito",
+        "azure": "Microsoft Entra External ID",
+        "gcp": "Identity Platform",
+    },
+    "config": {
+        "aws": "AWS Systems Manager Parameter Store",
+        "azure": "Azure App Configuration",
+        "gcp": "Parameter Manager",
+    },
+    "network": {"aws": "Amazon VPC", "azure": "Azure Virtual Network", "gcp": "VPC network"},
+    "nat": {"aws": "NAT gateway", "azure": "Azure NAT Gateway", "gcp": "Cloud NAT"},
+    "igw": {
+        "aws": "Internet gateway",
+        "azure": "Virtual Network default outbound / Public IP",
+        "gcp": "VPC default internet gateway route",
+    },
+    "endpoints": {
+        "aws": "VPC endpoints (PrivateLink)",
+        "azure": "Azure Private Endpoint / Private Link",
+        "gcp": "Private Service Connect",
+    },
+    "flowlogs": {
+        "aws": "VPC Flow Logs",
+        "azure": "Virtual network flow logs (Network Watcher)",
+        "gcp": "VPC Flow Logs",
+    },
+    "vpn": {"aws": "AWS Site-to-Site VPN / Transit Gateway", "azure": "Azure VPN Gateway", "gcp": "Cloud VPN"},
+    "firewall": {"aws": "Security groups", "azure": "Network security groups", "gcp": "VPC firewall rules"},
+}
+# Managed AI model platform per cloud (AI SDK usage detected in code or manifests).
+AI_PLATFORM = {
+    "aws": "Amazon Bedrock",
+    "azure": "Azure OpenAI in Azure AI Foundry",
+    "gcp": "Vertex AI (Gemini)",
 }
 
 
@@ -294,7 +329,33 @@ DEFAULT_STRATEGY = {
     "dns": "replatform",
     "secrets": "replatform",
     "iam": "refactor",
+    "identity": "replatform",
+    "config": "replatform",
+    "network": "replatform",
+    "ai": "retain",
 }
+
+
+CONTAINER_ORIGINS = ("compose", "kubernetes", "helm", "dockerfile")
+
+
+def platform(graph: dict, profile: dict) -> dict[str, str]:
+    """One compute platform for every long-running container of the app, chosen by signal."""
+    nodes = graph.get("nodes") or []
+    k8s_nodes = [n for n in nodes if n.get("origin") in ("kubernetes", "helm")]
+    if k8s_nodes or profile.get("has_kubernetes"):
+        where = (k8s_nodes[0].get("evidence") or [{}])[0].get("path") if k8s_nodes else None
+        reason = "Kubernetes manifests or Helm charts are present" + (f" ({where})" if where else "")
+        return {"key": "kubernetes", "reason": reason + "; all long-running containers run on one managed cluster."}
+    if any(n.get("origin") in CONTAINER_ORIGINS for n in nodes) or profile.get("has_docker"):
+        return {
+            "key": "containers",
+            "reason": "Containers (Dockerfile / Docker Compose) without Kubernetes manifests; all long-running "
+            "containers run on one serverless container platform.",
+        }
+    if any(n.get("kind") == "function" for n in nodes):
+        return {"key": "serverless", "reason": "Only serverless functions are defined; they stay on functions."}
+    return {"key": "containers", "reason": "No container or Kubernetes signal; serverless containers by default."}
 
 
 def component_service(node: dict, cloud: str, kubernetes: bool = False) -> str:
@@ -302,12 +363,28 @@ def component_service(node: dict, cloud: str, kubernetes: bool = False) -> str:
     iac = iac_service(node, cloud)
     if iac:
         return iac
+    if kind == "ai":
+        home = node.get("ai_provider")
+        if home == cloud:
+            return f"current: {node.get('name')} on {AI_PLATFORM[cloud]}"
+        if home in CLOUDS:
+            return AI_PLATFORM[cloud]
+        return (
+            f"Keep {node.get('name')} or move to {AI_PLATFORM[cloud]}; store its key in {SERVICES['secrets'][1][cloud]}"
+        )
     if kind == "external":
         return f"Keep {node.get('name')} (SaaS); store its credentials in {SERVICES['secrets'][1][cloud]}"
     if tech in COMPONENT_SERVICES:
         return COMPONENT_SERVICES[tech][cloud]
     if tech in SERVICES:
         return SERVICES[tech][1][cloud]
+    containerized = node.get("origin") in CONTAINER_ORIGINS
+    if kind in ("service", "worker") or (kind == "frontend" and containerized):
+        if kubernetes:
+            return SERVICES["kubernetes"][1][cloud]
+        return COMPONENT_SERVICES["worker"][cloud] if kind == "worker" else SERVICES["containers"][1][cloud]
+    if kind == "cron" and kubernetes and containerized:
+        return f"{SERVICES['kubernetes'][1][cloud]} (Kubernetes CronJob)"
     by_kind = {
         "cache": "Redis",
         "queue": "queue",
@@ -319,7 +396,7 @@ def component_service(node: dict, cloud: str, kubernetes: bool = False) -> str:
         return SERVICES[by_kind[kind]][1][cloud]
     if kind in COMPONENT_SERVICES:
         return COMPONENT_SERVICES[kind][cloud]
-    return SERVICES["kubernetes" if kubernetes and kind == "service" else "containers"][1][cloud]
+    return SERVICES["kubernetes" if kubernetes else "containers"][1][cloud]
 
 
 _LABEL_BAD = re.compile(r"[\"<>{}\[\]()|#;`&]")
@@ -336,6 +413,9 @@ SHAPES = {
     "secrets": ('[("', '")]'),
     "cdn": ('(["', '"])'),
     "dns": ('(["', '"])'),
+    "ai": ('{{"', '"}}'),
+    "identity": ('[("', '")]'),
+    "config": ('[("', '")]'),
 }
 
 
@@ -368,8 +448,15 @@ def mermaid(graph: dict, cloud: str | None = None, kubernetes: bool = False) -> 
 
 def target_architectures(graph: dict, profile: dict) -> dict[str, object]:
     """Per cloud: one row per current component with its managed service, plus Mermaid diagrams."""
-    k8s = bool(profile.get("has_kubernetes"))
-    out: dict[str, object] = {"source": "deterministic", "current_mermaid": mermaid(graph)}
+    plat = platform(graph, profile)
+    k8s = plat["key"] == "kubernetes"
+    out: dict[str, object] = {
+        "source": "deterministic",
+        "current_mermaid": mermaid(graph),
+        "platform": {**plat, **{c: _platform_service(plat["key"], c) for c in CLOUDS}},
+        # load generators / test harnesses: listed separately, never migrated as production components
+        "tooling": [t.get("name") for t in graph.get("tooling") or []],
+    }
     for cloud in CLOUDS:
         rows = [
             {
@@ -383,7 +470,12 @@ def target_architectures(graph: dict, profile: dict) -> dict[str, object]:
             }
             for n in graph.get("nodes") or []
         ]
-        out[cloud] = {"cloud": CLOUD_LABEL[cloud], "rows": rows, "mermaid": mermaid(graph, cloud, k8s)}
+        out[cloud] = {
+            "cloud": CLOUD_LABEL[cloud],
+            "platform": _platform_service(plat["key"], cloud),
+            "rows": rows,
+            "mermaid": mermaid(graph, cloud, k8s),
+        }
     return out
 
 
@@ -393,3 +485,9 @@ def graph_digest(graph: dict, limit: int = 2500) -> str:
     lines += [f"{e['source']} -> {e['target']} ({e['kind']})" for e in graph.get("edges") or []]
     lines += [f"auth: {a['approach']}" for a in graph.get("auth") or []]
     return "\n".join(lines)[:limit]
+
+
+def _platform_service(key: str, cloud: str) -> str:
+    if key == "serverless":
+        return COMPONENT_SERVICES["function"][cloud]
+    return SERVICES[key][1][cloud]
