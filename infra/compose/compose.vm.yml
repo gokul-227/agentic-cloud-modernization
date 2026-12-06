@@ -1,65 +1,102 @@
-# Interim deployment on the shared Oracle VM (also serves Remote AI Platform and Meet-Date-Party).
-# Rules (docs/ARCHITECTURE.md §11, ARCHITECTURE_REVIEW 12.1): hard memory/CPU caps, low CPU shares,
-# high OOM score so ACF is killed before RAP, its own Postgres, no untrusted code execution (D-8).
-# Ingress via Cloudflare Tunnel; no host ports are published. The web app is static (Cloudflare Pages).
+# Demo deployment on the shared Oracle VM (also serves Remote AI Platform and Meet-Date-Party).
+# Rules (docs/ARCHITECTURE.md §11, ARCHITECTURE_REVIEW 12.1): every container is prefixed acf-, has hard
+# CPU/memory caps (running total <= 1.5 CPU, <= 2.5 GB), low CPU shares and a high OOM score so ACF is
+# killed/throttled before RAP. Own Postgres/Redis on an acf-only network. No untrusted code execution (D-8).
+# Ingress: Cloudflare quick tunnel -> acf-caddy (static web + API on one origin). Only host port: loopback.
+# Runbook: docs/deploy/vm-demo.md. Secrets come from Infisical via --env-file (never committed).
 name: acf
 x-guard: &guard
   restart: unless-stopped
-  cpu_shares: 256
-  oom_score_adj: 800
+  cpu_shares: 128
+  oom_score_adj: 900
   security_opt: ["no-new-privileges:true"]
   logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+  networks: [acf]
+x-api-env: &api-env
+  ACF_ENVIRONMENT: staging
+  ACF_AUTH_MODE: demo
+  ACF_DEMO_PASSCODE: ${ACF_DEMO_PASSCODE:?}
+  ACF_DEV_TOKEN_SECRET: ${ACF_DEV_TOKEN_SECRET:?}
+  ACF_DATABASE_URL: postgresql+asyncpg://acf_app:${ACF_APP_DB_PASSWORD:?}@acf-postgres:5432/acf
+  ACF_MIGRATION_DATABASE_URL: postgresql+asyncpg://acf_owner:${ACF_OWNER_DB_PASSWORD:?}@acf-postgres:5432/acf
+  ACF_APP_DB_PASSWORD: ${ACF_APP_DB_PASSWORD}
+  ACF_REDIS_URL: redis://acf-redis:6379/0
+  ACF_PUBLIC_BASE_URL: ${ACF_PUBLIC_URL:-http://127.0.0.1:18480}
+  ACF_PUBLIC_API_URL: ${ACF_PUBLIC_URL:-http://127.0.0.1:18480}
+  ACF_CORS_ORIGINS: '["${ACF_PUBLIC_URL:-http://127.0.0.1:18480}"]'
+  ACF_DATA_DIR: /app/var/data
+  ACF_GROQ_API_KEY: ${GROQ_API_KEY:-}
+  ACF_CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+  ACF_CLOUDFLARE_AI_TOKEN: ${ACF_CLOUDFLARE_AI_TOKEN:-}
+  ACF_ENCRYPTION_KEY: ${ACF_ENCRYPTION_KEY:-}
+  ACF_STATE_SECRET: ${ACF_STATE_SECRET:-}
 services:
   postgres:
     <<: *guard
+    container_name: acf-postgres
     image: pgvector/pgvector:pg16
-    mem_limit: 1g
-    cpus: 0.75
-    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=40"]
+    mem_limit: 640m
+    memswap_limit: 640m
+    cpus: 0.35
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=40"]
     environment:
       POSTGRES_USER: acf_owner
-      POSTGRES_PASSWORD: ${ACF_OWNER_DB_PASSWORD:?set in Infisical}
+      POSTGRES_PASSWORD: ${ACF_OWNER_DB_PASSWORD:?}
       POSTGRES_DB: acf
-    volumes: [acf-pg:/var/lib/postgresql/data]
-    networks: [acf]
+    volumes: [acf-pgdata:/var/lib/postgresql/data]
     healthcheck: {test: ["CMD-SHELL", "pg_isready -U acf_owner -d acf"], interval: 5s, retries: 20}
   redis:
     <<: *guard
+    container_name: acf-redis
     image: redis:7-alpine
     mem_limit: 128m
-    cpus: 0.25
+    memswap_limit: 128m
+    cpus: 0.1
     command: ["redis-server", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
-    networks: [acf]
   migrate:
-    image: ${ACF_API_IMAGE:-ghcr.io/gokul-227/acf-api:latest}
+    <<: *guard
+    container_name: acf-migrate
+    restart: "no"
+    image: acf-api:local
+    build: {context: ../../apps/api}
     command: ["alembic", "upgrade", "head"]
-    environment:
-      ACF_ENVIRONMENT: production
-      ACF_AUTH_MODE: workos
-      ACF_WORKOS_CLIENT_ID: ${ACF_WORKOS_CLIENT_ID:?}
-      ACF_MIGRATION_DATABASE_URL: postgresql+asyncpg://acf_owner:${ACF_OWNER_DB_PASSWORD}@postgres:5432/acf
-      ACF_APP_DB_PASSWORD: ${ACF_APP_DB_PASSWORD:?}
+    environment: *api-env
     depends_on: {postgres: {condition: service_healthy}}
-    networks: [acf]
     mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.2
   api:
     <<: *guard
-    image: ${ACF_API_IMAGE:-ghcr.io/gokul-227/acf-api:latest}
-    mem_limit: 384m
-    cpus: 0.5
+    container_name: acf-api
+    image: acf-api:local
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 0.6
     read_only: true
     tmpfs: [/tmp]
-    environment:
-      ACF_ENVIRONMENT: production
-      ACF_AUTH_MODE: workos
-      ACF_WORKOS_CLIENT_ID: ${ACF_WORKOS_CLIENT_ID:?}
-      ACF_DATABASE_URL: postgresql+asyncpg://acf_app:${ACF_APP_DB_PASSWORD}@postgres:5432/acf
-      ACF_REDIS_URL: redis://redis:6379/0
-      ACF_CORS_ORIGINS: ${ACF_CORS_ORIGINS:?}
-      ACF_PUBLIC_BASE_URL: ${ACF_PUBLIC_BASE_URL:?}
+    environment: *api-env
+    volumes: [acf-data:/app/var/data]
     depends_on:
       migrate: {condition: service_completed_successfully}
       redis: {condition: service_started}
-    networks: [acf]
-networks: {acf: {}}
-volumes: {acf-pg: {}}
+  caddy:
+    <<: *guard
+    container_name: acf-caddy
+    image: acf-caddy:local
+    build: {context: ../.., dockerfile: infra/compose/caddy.Dockerfile}
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: 0.1
+    ports: ["127.0.0.1:18480:80"]
+    depends_on: [api]
+  cloudflared:
+    <<: *guard
+    container_name: acf-cloudflared
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "--url", "http://acf-caddy:80"]
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 0.1
+    depends_on: [caddy]
+networks: {acf: {name: acf-net}}
+volumes: {acf-pgdata: {name: acf-pgdata}, acf-data: {name: acf-data}}

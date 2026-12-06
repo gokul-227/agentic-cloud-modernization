@@ -12,6 +12,7 @@ RUN uv sync --frozen --no-dev
 
 FROM python:3.14-slim
 RUN useradd --system --uid 10001 acf
+RUN mkdir -p /app/var/data && chown -R 10001:10001 /app/var
 WORKDIR /app
 COPY --from=build --chown=acf:acf /app /app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1

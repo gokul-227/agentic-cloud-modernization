@@ -1,0 +1,19 @@
+# One origin for the demo: API paths -> acf-api, everything else -> the static Next.js export.
+{
+	admin off
+	auto_https off
+}
+:80 {
+	encode gzip
+	@api path /api/* /mcp /mcp/* /health /health/* /webhooks/* /oidc/* /docs /openapi.json
+	handle @api {
+		reverse_proxy acf-api:8000
+	}
+	handle {
+		root * /srv
+		try_files {path} {path}/index.html /index.html
+		file_server
+		header X-Content-Type-Options nosniff
+		header Referrer-Policy strict-origin-when-cross-origin
+	}
+}

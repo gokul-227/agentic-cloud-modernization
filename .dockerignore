@@ -1,0 +1,9 @@
+**/node_modules
+**/.next
+apps/web/out
+**/.venv
+**/var
+.env*
+**/.env*
+.git
+.claude
