@@ -273,10 +273,11 @@ class Sink:
     rule: str
     langs: frozenset[str]
     pattern: re.Pattern[str]
-    args: str = "first"  # first | all
+    args: str = "first"  # first | all | nth
     build: bool = False  # require string building in the argument (concat / interpolation)
     needs: re.Pattern[str] | None = None  # extra condition on the statement
     abs_url_ok: bool = False  # skip when the argument starts with a fixed absolute/relative URL literal
+    arg_index: int = 0  # with args="nth": which call argument is checked (e.g. the URL of http.NewRequest)
 
 
 def _s(rule: str, langs: str, pat: str, **kw: Any) -> Sink:
@@ -375,7 +376,9 @@ SINKS = [
         abs_url_ok=True,
     ),
     _s("flow.ssrf", "go", r"\bhttp\.(?:Get|Post|Head|PostForm)\s*\(", abs_url_ok=True),
-    _s("flow.ssrf", "go", r"\bhttp\.NewRequest(?:WithContext)?\s*\(", args="all", abs_url_ok=True),
+    # Only the URL argument counts: forwarding the request body to a configured service is not SSRF.
+    _s("flow.ssrf", "go", r"\bhttp\.NewRequest\s*\(", args="nth", arg_index=1, abs_url_ok=True),
+    _s("flow.ssrf", "go", r"\bhttp\.NewRequestWithContext\s*\(", args="nth", arg_index=2, abs_url_ok=True),
     _s(
         "flow.ssrf",
         "php",
@@ -448,6 +451,7 @@ SINKS = [
     _s("flow.xss", "js", r"\b(?:res|response)\.(?:send|write|end)\s*\(", build=True),
     _s("flow.xss", "js", r"dangerouslySetInnerHTML|\.(?:innerHTML|outerHTML)\s*=|\bdocument\.write\s*\(", args="all"),
     _s("flow.xss", "py", r"\b(?:mark_safe|Markup|SafeString|HttpResponse|make_response)\s*\(", build=False),
+    _s("flow.xss", "py", r"\brender_template_string\s*\("),
     _s("flow.xss", "java", r"\.getWriter\(\)\.(?:print|println|write)\s*\(", args="all"),
     _s("flow.xss", "go", r"\btemplate\.(?:HTML|JS|URL)\s*\(|\bfmt\.Fprint\w*\s*\(\s*w\b", args="all"),
     _s("flow.xss", "php", r"^\s*(?:echo|print)\b", args="all"),
@@ -683,6 +687,16 @@ def _first_arg(args: str) -> str:
     return args
 
 
+def _nth_arg(args: str, n: int) -> str:
+    for _ in range(n):
+        first = _first_arg(args)
+        if len(first) >= len(args):
+            return ""
+        args = args[len(first) + 1 :]
+    return _first_arg(args)
+
+
+AUTOESCAPED = re.compile(r"\s*(?:flask\.)?(?:render_template|render|render_to_response|TemplateResponse|jsonify)\s*\(")
 BUILD = re.compile(
     r"\+|`[^`]*\$\{|\bf[\"']|%\s*[\w(]|\.format\(|#\{|[\"'][^\"']*\$\w|\.\s*\$|\bconcat\(|Sprintf|String\.format|\.join\("
 )
@@ -805,11 +819,16 @@ def _scan_taint(path: str, lang: str, text: str, code: str, add: AddFn) -> None:
                 arg = stmt[m.end() :]
             elif m.group(0).rstrip().endswith("(") or m.group(0).endswith("?"):
                 args = _call_args(stmt, m.end() - 1 if m.group(0).rstrip().endswith("(") else m.end())
-                arg = _first_arg(args) if sink.args == "first" else args
+                if sink.args == "nth":
+                    arg = _nth_arg(args, sink.arg_index)
+                else:
+                    arg = _first_arg(args) if sink.args == "first" else args
             else:
                 arg = stmt[m.end() :]
             if not taint.tainted(arg) or SANITIZERS.search(arg):
                 continue
+            if sink.rule == "flow.xss" and lang == "py" and AUTOESCAPED.match(arg):
+                continue  # Jinja/Django templates escape their context values
             if sink.build and not BUILD.search(arg):
                 continue
             if sink.rule == "flow.sql-injection" and not (
