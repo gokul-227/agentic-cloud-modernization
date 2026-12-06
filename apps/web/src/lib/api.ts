@@ -161,6 +161,7 @@ export type Review = {
       partial?: boolean;
       partial_reason?: string;
       cloud_retry?: CloudRetry;
+      narrative_retry?: CloudRetry;
     };
     dependencies?: { checked: boolean; pinned_dependencies?: number; vulnerable_packages?: number; error?: string; reason?: string };
     not_analysed?: Area[];
@@ -263,6 +264,11 @@ export type CloudRetry = { pending: boolean; attempts: number; max_attempts?: nu
 
 export function cloudOptionsPending(r: { status: string; coverage?: { ai?: { cloud_retry?: CloudRetry } } } | undefined): boolean {
   return !!r && r.status === "completed" && !!r.coverage?.ai?.cloud_retry?.pending;
+}
+
+/** Background retry of a rate-limited migration plan (coverage.ai.narrative_retry). */
+export function narrativePending(r: { status: string; coverage?: { ai?: { narrative_retry?: CloudRetry } } } | undefined): boolean {
+  return !!r && r.status === "completed" && !!r.coverage?.ai?.narrative_retry?.pending;
 }
 
 /** A tracker site dropped from the latest consent: its old grant no longer works. */

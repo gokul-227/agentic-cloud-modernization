@@ -36,6 +36,19 @@ describe("architectureView", () => {
     expect(v.narrative?.phases).toHaveLength(1);
     expect(v.narrative?.phases[0].components.map((c) => c.id)).toEqual(["db"]);
     expect(v.narrativeUnavailable).toBeNull();
+    expect(v.aiStrategies).toEqual({ db: "replatform" });
+  });
+
+  it("uses the API's per-component strategy map, ignoring unknown ids", () => {
+    const v = architectureView({
+      current_architecture: graph,
+      architecture_narrative: {
+        origin: "ai",
+        phases: [{ name: "P", components: [{ id: "api", strategy: "rehost", why: "" }] }],
+        strategies: { api: "refactor", ghost: "retire" },
+      },
+    })!;
+    expect(v.aiStrategies).toEqual({ api: "refactor" });
   });
 
   it("reports why the AI plan is missing", () => {

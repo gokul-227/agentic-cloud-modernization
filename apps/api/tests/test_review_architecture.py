@@ -247,6 +247,7 @@ def test_validate_narrative_drops_unknown_components():
     assert out["origin"] == "ai" and len(out["phases"]) == 1
     assert [c["id"] for c in out["phases"][0]["components"]] == ["db"]
     assert out["risks"] == ["Downtime during `db` cutover."]
+    assert out["strategies"] == {"db": "replatform"}  # per-component map, graph ids only
     with pytest.raises(ai.InvalidNarrative):
         ai.validate_narrative({"phases": [{"components": [{"id": "ghost"}]}]}, g)
 
@@ -263,3 +264,73 @@ async def test_architecture_narrative_uses_compact_graph(monkeypatch):
     out = await ai.architecture_narrative(None, g)
     assert out["model"] == "m" and out["phases"][0]["components"][0]["id"] == "api"
     assert len(seen["user"]) <= 2500 and "api | service" in seen["user"]
+
+
+async def test_rate_limited_narrative_retries_and_resumes(client, make_user, monkeypatch):
+    """A 429 on the narrative call leaves coverage.ai.narrative_retry pending; the background retry fills
+    the plan in, and a pending retry interrupted by a restart is found and resumed on startup."""
+    import asyncio
+    import uuid
+
+    from acf.domains.review import engine
+    from acf.domains.review.gateway import NoModelAvailable
+    from tests.test_reviews_api import setup_project, wait_review
+
+    state = {"narr": 0, "fail_until": 2}
+    plan = {"phases": [{"name": "Data", "components": [{"id": "db", "strategy": "replatform", "why": "managed"}]}]}
+
+    async def fake(settings, system, user, *, max_tokens=6000):
+        if system is ai.ARCH_SYSTEM:
+            state["narr"] += 1
+            if state["narr"] <= state["fail_until"]:
+                raise NoModelAvailable("groq: HTTP 429 rate_limit_exceeded")
+            return plan, "groq:test"
+        raise NoModelAvailable("groq: invalid json")  # other calls fail without a retry
+
+    async def fake_review(*args, **kwargs):
+        return [], {"summary": "ok"}, "groq:test"
+
+    monkeypatch.setattr(ai, "complete_json", fake)
+    monkeypatch.setattr(ai, "review", fake_review)
+    monkeypatch.setattr(engine, "providers", lambda s: ["groq"])
+    monkeypatch.setattr(ai, "NARRATIVE_RETRY_DELAYS", (0.2, 0.2, 0.2))
+    u = await make_user("narr")
+    pid = await setup_project(u)
+    up = await client.post(
+        f"/api/v1/projects/{pid}/sources/archive",
+        headers=u.h(),
+        files={"file": ("app.zip", make_zip(COMPOSE_REPO), "application/zip")},
+    )
+    assert up.status_code == 201, up.text
+    rv = (await client.post(f"/api/v1/projects/{pid}/reviews", json={}, headers=u.h())).json()
+    rv = await wait_review(u, rv["id"])
+    assert rv["status"] == "completed"
+    retry = rv["coverage"]["ai"]["narrative_retry"]
+    assert retry["pending"] is True and retry["attempts"] == 0 and retry["max_attempts"] == 3
+
+    async def poll() -> dict:
+        r: dict = {}
+        for _ in range(60):
+            await asyncio.sleep(0.1)
+            r = (await client.get(f"/api/v1/reviews/{rv['id']}", headers=u.h())).json()
+            if not r["coverage"]["ai"]["narrative_retry"]["pending"]:
+                break
+        return r
+
+    rv = await poll()
+    retry = rv["coverage"]["ai"]["narrative_retry"]
+    assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
+    assert rv["profile"]["architecture_narrative"]["strategies"] == {"db": "replatform"}
+
+    # Restart: a pending narrative retry is resumed from the persisted graph with the remaining attempts.
+    review_id, org_id = uuid.UUID(rv["id"]), uuid.UUID(u.org)
+    await engine._update_narrative_retry(org_id, review_id, {"pending": True, "attempts": 1, "max_attempts": 3})
+    assert await engine.resume_cloud_retries() >= 1
+    rv = await poll()
+    retry = rv["coverage"]["ai"]["narrative_retry"]
+    assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
+
+    await engine._update_narrative_retry(org_id, review_id, {"pending": True, "attempts": 3, "max_attempts": 3})
+    await engine.resume_cloud_retries()
+    rv = (await client.get(f"/api/v1/reviews/{rv['id']}", headers=u.h())).json()
+    assert rv["coverage"]["ai"]["narrative_retry"]["pending"] is False

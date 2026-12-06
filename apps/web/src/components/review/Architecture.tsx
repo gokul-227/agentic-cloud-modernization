@@ -9,7 +9,7 @@ import { CLOUD_KEYS, CLOUD_NAME, type CloudKey } from "@/lib/cloudOptions";
 
 type Tab = "current" | CloudKey;
 
-export function Architecture({ view }: { view: ArchitectureView }) {
+export function Architecture({ view, narrativePending = false }: { view: ArchitectureView; narrativePending?: boolean }) {
   const [tab, setTab] = useState<Tab>("current");
   const target = tab === "current" ? null : view.targets[tab];
   const names = new Map(view.nodes.map((n) => [n.id, n.name]));
@@ -78,6 +78,9 @@ export function Architecture({ view }: { view: ArchitectureView }) {
                   <th className="py-1 pr-3">Today</th>
                   <th className="py-1 pr-3">{CLOUD_NAME[tab as CloudKey]} service</th>
                   <th className="py-1 pr-3">Default strategy</th>
+                  <th className="py-1 pr-3">
+                    AI suggestion <Badge tone="slate">AI</Badge>
+                  </th>
                   <th className="py-1 pr-3">Evidence</th>
                 </tr>
               </thead>
@@ -88,6 +91,13 @@ export function Architecture({ view }: { view: ArchitectureView }) {
                     <td className="py-1 pr-3">{r.current}</td>
                     <td className="py-1 pr-3">{r.service}</td>
                     <td className="py-1 pr-3">{STRATEGY_LABEL[r.strategy] ?? r.strategy}</td>
+                    <td className="py-1 pr-3">
+                      {view.aiStrategies[r.component] ? (
+                        STRATEGY_LABEL[view.aiStrategies[r.component]] ?? view.aiStrategies[r.component]
+                      ) : (
+                        <span className="text-slate-400">{narrativePending ? "pending" : "—"}</span>
+                      )}
+                    </td>
                     <td className="py-1 pr-3 font-mono text-[11px] text-slate-500">{r.evidence.join(", ")}</td>
                   </tr>
                 ))}
@@ -105,7 +115,11 @@ export function Architecture({ view }: { view: ArchitectureView }) {
         <h4 className="mb-2 text-sm font-semibold">
           Migration phases {view.narrative && <Badge tone="slate">AI-generated</Badge>}
         </h4>
-        {view.narrative ? (
+        {narrativePending && !view.narrative ? (
+          <p className="text-sm text-slate-500" role="status">
+            Migration plan is being generated… This page refreshes automatically.
+          </p>
+        ) : view.narrative ? (
           <div className="space-y-3 text-sm">
             {view.narrative.rationale && <p>{view.narrative.rationale}</p>}
             <ol className="list-decimal space-y-2 pl-5">

@@ -31,6 +31,8 @@ export type ArchitectureView = {
   currentMermaid: string;
   targets: Partial<Record<CloudKey, { rows: TargetRow[]; mermaid: string }>>;
   narrative: { phases: NarrativePhase[]; risks: string[]; rationale: string; model?: string } | null;
+  /** AI-suggested strategy per graph component id (from the migration phases). */
+  aiStrategies: Record<string, string>;
   narrativeUnavailable: string | null;
 };
 
@@ -53,8 +55,13 @@ export function architectureView(profile: Record<string, unknown>): Architecture
   const phases = arr<NarrativePhase>(n?.phases)
     .map((p) => ({ ...p, components: arr<NarrativePhase["components"][number]>(p.components).filter((c) => known.has(c.id)) }))
     .filter((p) => p.components.length);
+  const aiStrategies: Record<string, string> = {};
+  const rawMap = (n?.strategies ?? {}) as Record<string, unknown>;
+  for (const [id, v] of Object.entries(rawMap)) if (known.has(id) && typeof v === "string") aiStrategies[id] = v;
+  for (const p of phases) for (const c of p.components) aiStrategies[c.id] ??= c.strategy;
   return {
     nodes,
+    aiStrategies,
     edges: arr<ArchEdge>(graph?.edges),
     auth: arr(graph?.auth),
     currentMermaid: str(t.current_mermaid),
