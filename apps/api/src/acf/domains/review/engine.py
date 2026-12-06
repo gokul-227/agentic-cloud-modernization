@@ -11,7 +11,7 @@ import logging
 import math
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import select, update
@@ -124,11 +124,10 @@ async def _wait_committed(org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
     return False
 
 
-async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
-    if not await _wait_committed(org_id, review_id):
-        log.warning("review %s was never committed; abandoning", review_id)
-        return False
-    await _set(org_id, review_id, status="running", stage="loading sources", started_at=datetime.now(UTC))
+async def _load_inputs(
+    settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID
+) -> tuple[Snapshot | None, list[tuple[str, str]], str, str | None, dict | None]:
+    """(snapshot, requirements, product stage, target cloud, project settings) for a review."""
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org_id, user=None, principal="system:review")
         rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one()
@@ -139,8 +138,6 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         )
         stage, cloud = rv.product_stage, rv.target_cloud
         project_settings = (await s.execute(select(Project.settings).where(Project.id == rv.project_id))).scalar()
-    cloud_conn = (project_settings or {}).get("cloud") or {}
-
     snap: Snapshot | None = None
     reqs: list[tuple[str, str]] = []
     for src in sources:
@@ -154,6 +151,31 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
             else:  # several archives: namespace by source name
                 for p, f in part.files.items():
                     snap.files[f"{src.name}/{p}"] = f
+    return snap, reqs, stage, cloud, project_settings
+
+
+def _retry_state(attempts: int, max_attempts: int, delays: tuple[float, ...], error: str | None = None) -> dict:
+    """Visible background-retry state; next_attempt_at shows the retry is actually scheduled."""
+    state: dict[str, object] = {"pending": attempts < max_attempts, "attempts": attempts, "max_attempts": max_attempts}
+    if error:
+        state["last_error"] = error[:300]
+    if attempts < max_attempts and attempts < len(delays):
+        state["next_attempt_at"] = (datetime.now(UTC) + timedelta(seconds=delays[attempts])).isoformat()
+    return state
+
+
+def ai_areas(has_snapshot: bool) -> set[str]:
+    base = {"requirements", "architecture", "cloud", "features", "cost"}
+    return base | {"performance"} if has_snapshot else base
+
+
+async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
+    if not await _wait_committed(org_id, review_id):
+        log.warning("review %s was never committed; abandoning", review_id)
+        return False
+    await _set(org_id, review_id, status="running", stage="loading sources", started_at=datetime.now(UTC))
+    snap, reqs, stage, cloud, project_settings = await _load_inputs(settings, org_id, review_id)
+    cloud_conn = (project_settings or {}).get("cloud") or {}
 
     found: list[RawFinding] = []
     analysed: set[str] = set()
@@ -206,44 +228,37 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         profile["cloud_mapping"] = {"source": "deterministic", "rows": mapping}
     extra: dict[str, object] = {}
     cloud_retry: object = None
-    narrative_retry = False
+    narrative_retry = review_retry = False
     if providers(settings) and (snap is not None or reqs):
         await _set(org_id, review_id, stage="AI architecture, product and cost review")
         try:
             ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud, mapping)
             found += ai_findings
-            analysed |= (
-                {"requirements", "architecture", "cloud", "features", "performance", "cost"}
-                if snap
-                else {"requirements", "architecture", "cloud", "features", "cost"}
-            )
+            analysed |= ai_areas(snap is not None)
             coverage["ai"] = {"used": True, "model": model}
             cloud_retry = extra.pop("cloud_retry", None)
             if extra.get("partial"):
                 coverage["ai"] = {**coverage["ai"], "partial": True, "partial_reason": extra.pop("partial")}
             if isinstance(cloud_retry, dict):
-                coverage["ai"]["cloud_retry"] = {
-                    "pending": True,
-                    "attempts": 0,
-                    "max_attempts": len(ai.CLOUD_RETRY_DELAYS),
-                    "last_error": cloud_retry["error"],
-                }
+                coverage["ai"]["cloud_retry"] = _retry_state(
+                    0, len(ai.CLOUD_RETRY_DELAYS), ai.CLOUD_RETRY_DELAYS, str(cloud_retry["error"])
+                )
         except NoModelAvailable as exc:
             coverage["ai"] = {"used": False, "reason": f"model providers failed: {exc}"}
+            if ai.retryable(exc):
+                # Summary/findings, cloud options and narrative all re-run in the background.
+                review_retry = True
+                state = _retry_state(0, len(ai.REVIEW_RETRY_DELAYS), ai.REVIEW_RETRY_DELAYS, str(exc))
+                coverage["ai"]["review_retry"] = state
+                # Also marks the review for the startup resume lookup (acf.pending_cloud_retries).
+                coverage["ai"]["cloud_retry"] = {**state, "waiting_for": "review_retry"}
         graph_now = profile.get("current_architecture")
         if isinstance(graph_now, dict) and graph_now.get("nodes") and coverage["ai"].get("used"):
-            try:
-                profile["architecture_narrative"] = await ai.architecture_narrative(settings, graph_now)
-            except (NoModelAvailable, ai.InvalidNarrative) as exc:
-                profile["architecture_narrative"] = {"origin": "ai", "unavailable": str(exc)[:300]}
-                if isinstance(exc, NoModelAvailable) and ai.rate_limited(exc):
-                    narrative_retry = True
-                    coverage["ai"]["narrative_retry"] = {
-                        "pending": True,
-                        "attempts": 0,
-                        "max_attempts": len(ai.NARRATIVE_RETRY_DELAYS),
-                        "last_error": str(exc)[:300],
-                    }
+            narrative, nstate = await _narrative_once(settings, graph_now, profile, cloud)
+            profile["architecture_narrative"] = narrative
+            if nstate is not None:
+                narrative_retry = True
+                coverage["ai"]["narrative_retry"] = nstate
     else:
         coverage["ai"] = {"used": False, "reason": "no model provider configured" if snap or reqs else "no sources"}
     coverage["not_analysed"] = [a for a in AREAS if a not in analysed]
@@ -293,7 +308,22 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         _spawn(retry_cloud_options(org_id, review_id, str(cloud_retry["digest"]), cloud_retry.get("preferred")))
     if narrative_retry:
         _spawn(retry_narrative(org_id, review_id))
+    if review_retry:
+        _spawn(retry_ai_review(org_id, review_id))
     return True
+
+
+async def _narrative_once(
+    settings: Settings, graph: dict, profile: dict, cloud: str | None
+) -> tuple[dict, dict | None]:
+    """Run the narrative call once. Returns (narrative or unavailable marker, retry state or None)."""
+    try:
+        return await ai.architecture_narrative(settings, graph, ai.allowed_clouds(profile, cloud)), None
+    except (NoModelAvailable, ai.InvalidNarrative) as exc:
+        state = None
+        if ai.retryable(exc):
+            state = _retry_state(0, len(ai.NARRATIVE_RETRY_DELAYS), ai.NARRATIVE_RETRY_DELAYS, str(exc))
+        return {"origin": "ai", "unavailable": str(exc)[:300]}, state
 
 
 def _spawn(coro: Awaitable[None]) -> None:
@@ -365,9 +395,11 @@ async def _retry_loop(
         try:
             result = await call()
         except expected as exc:
-            retry["last_error"] = str(exc)[:300]
-            retry["pending"] = attempt < len(delays)
-            await store(org_id, review_id, retry)
+            if not ai.retryable(exc):
+                retry.update(pending=False, last_error=str(exc)[:300])
+                await store(org_id, review_id, retry)
+                return
+            await store(org_id, review_id, _retry_state(attempt, len(delays), delays, str(exc)))
             continue
         except Exception as exc:
             log.exception("%s retry failed for review %s", what, review_id)
@@ -412,6 +444,15 @@ async def _load_graph(org_id: uuid.UUID, review_id: uuid.UUID) -> dict | None:
     return graph if isinstance(graph, dict) and graph.get("nodes") else None
 
 
+async def _allowed_clouds(org_id: uuid.UUID, review_id: uuid.UUID) -> set[str]:
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+        if rv is None:
+            return set()
+        return ai.allowed_clouds(dict(rv.profile or {}), rv.target_cloud)
+
+
 async def retry_narrative(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0) -> None:
     """Background retry of a rate-limited architecture-narrative call (ai.NARRATIVE_RETRY_DELAYS).
     The graph is re-read from the persisted profile; state is kept in coverage.ai.narrative_retry."""
@@ -421,7 +462,7 @@ async def retry_narrative(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0
         graph = await _load_graph(org_id, review_id)
         if graph is None:
             raise ai.InvalidNarrative("architecture graph no longer available")
-        return await ai.architecture_narrative(settings, graph)
+        return await ai.architecture_narrative(settings, graph, await _allowed_clouds(org_id, review_id))
 
     await _retry_loop(
         org_id,
@@ -464,6 +505,140 @@ def _pending(rv_coverage: dict | None, key: str) -> dict | None:
     return retry if isinstance(retry, dict) and retry.get("pending") is True else None
 
 
+async def _review_attempts(org_id: uuid.UUID, review_id: uuid.UUID) -> int | None:
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+        retry = _pending(rv.coverage if rv is not None else None, "review_retry")
+    return int(retry.get("attempts") or 0) if retry else None
+
+
+async def _apply_ai_review(
+    org_id: uuid.UUID, review_id: uuid.UUID, ai_findings: list[RawFinding], extra: dict, model: str
+) -> tuple[dict | None, dict | None, str | None]:
+    """Persist a successful background summary/findings call: AI findings, summary, profile.ai, scores
+    and coverage. Returns (cloud retry request, graph for the narrative, target cloud)."""
+    extra = dict(extra)
+    cloud_retry = extra.pop("cloud_retry", None)
+    partial = extra.pop("partial", None)
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+        if rv is None:
+            return None, None, None
+        for f in ai_findings:
+            s.add(
+                Finding(
+                    organization_id=org_id,
+                    review_id=review_id,
+                    area=f.area,
+                    severity=f.severity,
+                    title=f.title,
+                    description=f.description,
+                    recommendation=f.recommendation,
+                    rule_id=f.rule_id,
+                    origin=f.origin,
+                    confidence=f.confidence,
+                    effort=f.effort,
+                    evidence=f.evidence,
+                )
+            )
+        await s.flush()
+        rows = (await s.execute(select(Finding).where(Finding.review_id == review_id))).scalars().all()
+        coverage = dict(rv.coverage or {})
+        profile = dict(rv.profile or {})
+        has_snapshot = bool(coverage.get("files_analysed"))
+        analysed = {a for a in AREAS if a not in (coverage.get("not_analysed") or [])} | ai_areas(has_snapshot)
+        all_findings = [
+            RawFinding(
+                f.area,
+                f.severity,
+                f.title,
+                f.description,
+                f.recommendation,
+                f.rule_id,
+                origin=f.origin,
+                confidence=f.confidence if f.confidence is not None else 1.0,
+            )
+            for f in rows
+        ]
+        scores, overall = score(all_findings, analysed)
+        ai_cov = dict(coverage.get("ai") or {})
+        ai_cov.update(used=True, model=model)
+        ai_cov.pop("reason", None)
+        ai_cov["review_retry"] = {**dict(ai_cov.get("review_retry") or {}), "pending": False, "succeeded": True}
+        ai_cov["review_retry"].pop("next_attempt_at", None)
+        if partial:
+            ai_cov.update(partial=True, partial_reason=partial)
+        if isinstance(cloud_retry, dict):
+            ai_cov["cloud_retry"] = _retry_state(
+                0, len(ai.CLOUD_RETRY_DELAYS), ai.CLOUD_RETRY_DELAYS, str(cloud_retry["error"])
+            )
+        else:
+            ai_cov["cloud_retry"] = {"pending": False, "succeeded": not partial, "attempts": 0, "max_attempts": 0}
+        coverage["ai"] = ai_cov
+        coverage["not_analysed"] = [a for a in AREAS if a not in analysed]
+        profile["ai"] = {k: v for k, v in extra.items() if k != "summary"}
+        rv.profile, rv.coverage, rv.scores, rv.overall_score = profile, coverage, scores, overall
+        if extra.get("summary"):
+            rv.summary = str(extra["summary"])
+        graph = profile.get("current_architecture")
+        cloud = rv.target_cloud
+    graph = graph if isinstance(graph, dict) and graph.get("nodes") else None
+    return (cloud_retry if isinstance(cloud_retry, dict) else None), graph, cloud
+
+
+async def retry_ai_review(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0) -> None:
+    """Background retry when the first AI call (summary/findings) failed for a rate limit or invalid
+    output. On success the cloud options and narrative follow, each with its own retry if needed.
+    State is kept in coverage.ai.review_retry; sources are re-read (prompts are never persisted)."""
+    settings = get_settings()
+
+    async def call() -> dict:
+        snap, reqs, stage, cloud, _ = await _load_inputs(settings, org_id, review_id)
+        async with sessionmaker()() as s, s.begin():
+            await _bind(s, org=org_id, user=None, principal="system:review")
+            rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one()
+            profile = dict(rv.profile or {})
+            rows = (await s.execute(select(Finding).where(Finding.review_id == review_id))).scalars().all()
+        prior = [RawFinding(f.area, f.severity, f.title, f.description, f.recommendation, f.rule_id) for f in rows]
+        mapping = (profile.get("cloud_mapping") or {}).get("rows") or []
+        ai_profile = {k: v for k, v in profile.items() if k not in ("ai", "architecture_narrative")}
+        findings, extra, model = await ai.review(settings, snap, reqs, ai_profile, prior, stage, cloud, mapping)
+        return {"findings": findings, "extra": extra, "model": model}
+
+    async def store(org: uuid.UUID, rid: uuid.UUID, retry: dict[str, object], result: dict | None = None) -> None:
+        if result is None:
+            await _update_retry(org, rid, "review_retry", retry)
+            if retry.get("pending") is False:  # gave up: the dependent cloud options are settled too
+                await _update_retry(org, rid, "cloud_retry", {**retry, "waiting_for": "review_retry"})
+            return
+        cloud_req, graph, cloud = await _apply_ai_review(org, rid, result["findings"], result["extra"], result["model"])
+        await _update_retry(org, rid, "review_retry", retry)
+        if cloud_req is not None:
+            _spawn(retry_cloud_options(org, rid, str(cloud_req["digest"]), cloud_req.get("preferred")))
+        if graph is not None:
+            async with sessionmaker()() as s, s.begin():
+                await _bind(s, org=org, user=None, principal="system:review")
+                rv = (await s.execute(select(Review).where(Review.id == rid))).scalar_one()
+                profile = dict(rv.profile or {})
+            narrative, nstate = await _narrative_once(settings, graph, profile, cloud)
+            await _update_narrative_retry(org, rid, nstate or {"pending": False, "attempts": 0}, narrative)
+            if nstate is not None:
+                _spawn(retry_narrative(org, rid))
+
+    await _retry_loop(
+        org_id,
+        review_id,
+        ai.REVIEW_RETRY_DELAYS,
+        done,
+        call,
+        (NoModelAvailable,),
+        store,
+        "AI review",
+    )
+
+
 async def _narrative_attempts(org_id: uuid.UUID, review_id: uuid.UUID) -> int | None:
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org_id, user=None, principal="system:review")
@@ -481,6 +656,20 @@ async def resume_cloud_retries() -> int:
         pending = (await s.execute(sql_text("SELECT id, organization_id FROM acf.pending_cloud_retries()"))).all()
     resumed = 0
     for review_id, org_id in pending:
+        try:
+            review_done = await _review_attempts(org_id, review_id)
+        except Exception:
+            log.exception("could not resume AI retries for review %s", review_id)
+            continue
+        if review_done is not None:  # the summary call failed: it re-runs cloud options and narrative too
+            if review_done >= len(ai.REVIEW_RETRY_DELAYS):
+                settled = {"pending": False, "attempts": review_done, "max_attempts": len(ai.REVIEW_RETRY_DELAYS)}
+                await _update_retry(org_id, review_id, "review_retry", settled)
+                await _update_retry(org_id, review_id, "cloud_retry", {**settled, "waiting_for": "review_retry"})
+            else:
+                _spawn(retry_ai_review(org_id, review_id, review_done))
+                resumed += 1
+            continue
         try:
             rebuilt = await _rebuild_cloud_digest(org_id, review_id)
             narrative_done = await _narrative_attempts(org_id, review_id)
