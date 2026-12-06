@@ -21,6 +21,8 @@ BUDGET = 12_000
 # A rate-limited cloud-options call is not waited on inline: the review finishes as partial and the
 # engine retries in the background after these delays (seconds), then gives up.
 CLOUD_RETRY_DELAYS: tuple[float, ...] = (120.0, 300.0, 600.0)
+# The architecture narrative (third call) uses the same backoff on a rate limit.
+NARRATIVE_RETRY_DELAYS: tuple[float, ...] = CLOUD_RETRY_DELAYS
 KEY_FILES = (
     "readme.md",
     "package.json",
@@ -212,7 +214,18 @@ def validate_narrative(data: dict, graph: dict) -> dict:
     # Free-text risks may mention a component id that is not in the graph; drop such sentences.
     ids_like = re.compile(r"`([a-z0-9_]+)`")
     risks = [r for r in _strs(data.get("risks"), 5) if all(m in known for m in ids_like.findall(r))]
-    return {"origin": "ai", "phases": phases, "risks": risks, "rationale": _clean(data.get("rationale"))}
+    # Per-component suggestion (first phase that mentions a component wins), keyed by graph id.
+    strategies: dict[str, str] = {}
+    for p in phases:
+        for c in p["components"]:
+            strategies.setdefault(c["id"], c["strategy"])
+    return {
+        "origin": "ai",
+        "phases": phases,
+        "strategies": strategies,
+        "risks": risks,
+        "rationale": _clean(data.get("rationale")),
+    }
 
 
 async def architecture_narrative(settings: Settings, graph: dict) -> dict:

@@ -14,7 +14,7 @@ import {
   AREAS,
   AREA_LABEL,
   api,
-  cloudOptionsPending,
+  cloudOptionsPending, narrativePending,
   isTracker,
   type Area,
   type Finding,
@@ -100,7 +100,7 @@ function Report() {
     queryFn: () => api<Review>(`/api/v1/reviews/${id}`),
     enabled: !!id,
     refetchInterval: (q) =>
-      q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : cloudOptionsPending(q.state.data) ? 30000 : false,
+      q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : cloudOptionsPending(q.state.data) || narrativePending(q.state.data) ? 30000 : false,
   });
   const done = review.data?.status === "completed";
   const findings = useQuery({
@@ -223,7 +223,7 @@ function Report() {
             </div>
           </Card>
 
-          {archView && <Architecture view={archView} />}
+          {archView && <Architecture view={archView} narrativePending={narrativePending(review.data)} />}
 
           <CloudOptions view={cloudView(prof, r.target_cloud)} aiReason={r.coverage.ai?.used ? r.coverage.ai.partial_reason : r.coverage.ai?.reason} />
 

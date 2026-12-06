@@ -180,6 +180,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         profile["cloud_mapping"] = {"source": "deterministic", "rows": mapping}
     extra: dict[str, object] = {}
     cloud_retry: object = None
+    narrative_retry = False
     if providers(settings) and (snap is not None or reqs):
         await _set(org_id, review_id, stage="AI architecture, product and cost review")
         try:
@@ -209,6 +210,14 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
                 profile["architecture_narrative"] = await ai.architecture_narrative(settings, graph_now)
             except (NoModelAvailable, ai.InvalidNarrative) as exc:
                 profile["architecture_narrative"] = {"origin": "ai", "unavailable": str(exc)[:300]}
+                if isinstance(exc, NoModelAvailable) and ai.rate_limited(exc):
+                    narrative_retry = True
+                    coverage["ai"]["narrative_retry"] = {
+                        "pending": True,
+                        "attempts": 0,
+                        "max_attempts": len(ai.NARRATIVE_RETRY_DELAYS),
+                        "last_error": str(exc)[:300],
+                    }
     else:
         coverage["ai"] = {"used": False, "reason": "no model provider configured" if snap or reqs else "no sources"}
     coverage["not_analysed"] = [a for a in AREAS if a not in analysed]
@@ -252,6 +261,8 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         )
     if isinstance(cloud_retry, dict):
         _spawn(retry_cloud_options(org_id, review_id, str(cloud_retry["digest"]), cloud_retry.get("preferred")))
+    if narrative_retry:
+        _spawn(retry_narrative(org_id, review_id))
     return True
 
 
@@ -261,9 +272,14 @@ def _spawn(coro: Awaitable[None]) -> None:
     task.add_done_callback(_tasks.discard)
 
 
-async def _update_cloud_retry(
-    org_id: uuid.UUID, review_id: uuid.UUID, retry: dict[str, object], opts: dict | None = None
+async def _update_retry(
+    org_id: uuid.UUID,
+    review_id: uuid.UUID,
+    key: str,
+    retry: dict[str, object],
+    apply: Callable[[dict, dict], None] | None = None,
 ) -> None:
+    """Store background-retry state in coverage.ai[key]; ``apply(profile, ai_cov)`` merges a success."""
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org_id, user=None, principal="system:review")
         rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
@@ -271,15 +287,67 @@ async def _update_cloud_retry(
             return
         coverage = dict(rv.coverage or {})
         ai_cov = dict(coverage.get("ai") or {})
-        ai_cov["cloud_retry"] = retry
-        if opts is not None:
-            ai_cov["partial"] = False
-            ai_cov.pop("partial_reason", None)
+        ai_cov[key] = retry
+        if apply is not None:
             profile = dict(rv.profile or {})
-            profile["ai"] = {**dict(profile.get("ai") or {}), **opts}
+            apply(profile, ai_cov)
             rv.profile = profile
         coverage["ai"] = ai_cov
         rv.coverage = coverage
+
+
+async def _update_cloud_retry(
+    org_id: uuid.UUID, review_id: uuid.UUID, retry: dict[str, object], opts: dict | None = None
+) -> None:
+    def apply(profile: dict, ai_cov: dict) -> None:
+        ai_cov["partial"] = False
+        ai_cov.pop("partial_reason", None)
+        profile["ai"] = {**dict(profile.get("ai") or {}), **(opts or {})}
+
+    await _update_retry(org_id, review_id, "cloud_retry", retry, apply if opts is not None else None)
+
+
+async def _update_narrative_retry(
+    org_id: uuid.UUID, review_id: uuid.UUID, retry: dict[str, object], narrative: dict | None = None
+) -> None:
+    def apply(profile: dict, _: dict) -> None:
+        profile["architecture_narrative"] = narrative
+
+    await _update_retry(org_id, review_id, "narrative_retry", retry, apply if narrative is not None else None)
+
+
+async def _retry_loop(
+    org_id: uuid.UUID,
+    review_id: uuid.UUID,
+    delays: tuple[float, ...],
+    done: int,
+    call: Callable[[], Awaitable[dict]],
+    expected: tuple[type[BaseException], ...],
+    store: Callable[..., Awaitable[None]],
+    what: str,
+) -> None:
+    """Shared backoff loop: ``call`` is retried after each delay; ``store(org, review, retry[, result])``."""
+    for attempt, delay in enumerate(delays, start=1):
+        if attempt <= done:
+            continue
+        await asyncio.sleep(delay)
+        retry: dict[str, object] = {"pending": True, "attempts": attempt, "max_attempts": len(delays)}
+        try:
+            result = await call()
+        except expected as exc:
+            retry["last_error"] = str(exc)[:300]
+            retry["pending"] = attempt < len(delays)
+            await store(org_id, review_id, retry)
+            continue
+        except Exception as exc:
+            log.exception("%s retry failed for review %s", what, review_id)
+            retry.update(pending=False, last_error=f"retry error ({type(exc).__name__})")
+            await store(org_id, review_id, retry)
+            return
+        retry["pending"] = False
+        retry["succeeded"] = True
+        await store(org_id, review_id, retry, result)
+        return
 
 
 async def retry_cloud_options(
@@ -289,28 +357,52 @@ async def retry_cloud_options(
     On success the options are merged into the review profile; state is kept in coverage.ai.cloud_retry.
     ``done`` is the number of attempts already made (set when resuming after a restart)."""
     settings = get_settings()
-    delays = ai.CLOUD_RETRY_DELAYS
-    for attempt, delay in enumerate(delays, start=1):
-        if attempt <= done:
-            continue
-        await asyncio.sleep(delay)
-        retry: dict[str, object] = {"pending": True, "attempts": attempt, "max_attempts": len(delays)}
-        try:
-            opts, _ = await ai.cloud_options(settings, digest, preferred)
-        except (NoModelAvailable, ai.InvalidCloudOptions) as exc:
-            retry["last_error"] = str(exc)[:300]
-            retry["pending"] = attempt < len(delays)
-            await _update_cloud_retry(org_id, review_id, retry)
-            continue
-        except Exception as exc:
-            log.exception("cloud options retry failed for review %s", review_id)
-            retry.update(pending=False, last_error=f"retry error ({type(exc).__name__})")
-            await _update_cloud_retry(org_id, review_id, retry)
-            return
-        retry["pending"] = False
-        retry["succeeded"] = True
-        await _update_cloud_retry(org_id, review_id, retry, opts)
-        return
+
+    async def call() -> dict:
+        opts, _ = await ai.cloud_options(settings, digest, preferred)
+        return opts
+
+    await _retry_loop(
+        org_id,
+        review_id,
+        ai.CLOUD_RETRY_DELAYS,
+        done,
+        call,
+        (NoModelAvailable, ai.InvalidCloudOptions),
+        _update_cloud_retry,
+        "cloud options",
+    )
+
+
+async def _load_graph(org_id: uuid.UUID, review_id: uuid.UUID) -> dict | None:
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+        graph = (rv.profile or {}).get("current_architecture") if rv is not None else None
+    return graph if isinstance(graph, dict) and graph.get("nodes") else None
+
+
+async def retry_narrative(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0) -> None:
+    """Background retry of a rate-limited architecture-narrative call (ai.NARRATIVE_RETRY_DELAYS).
+    The graph is re-read from the persisted profile; state is kept in coverage.ai.narrative_retry."""
+    settings = get_settings()
+
+    async def call() -> dict:
+        graph = await _load_graph(org_id, review_id)
+        if graph is None:
+            raise ai.InvalidNarrative("architecture graph no longer available")
+        return await ai.architecture_narrative(settings, graph)
+
+    await _retry_loop(
+        org_id,
+        review_id,
+        ai.NARRATIVE_RETRY_DELAYS,
+        done,
+        call,
+        (NoModelAvailable, ai.InvalidNarrative),
+        _update_narrative_retry,
+        "architecture narrative",
+    )
 
 
 async def _rebuild_cloud_digest(org_id: uuid.UUID, review_id: uuid.UUID) -> tuple[str, str | None, int] | None:
@@ -337,10 +429,23 @@ async def _rebuild_cloud_digest(org_id: uuid.UUID, review_id: uuid.UUID) -> tupl
     return digest, preferred, int(retry.get("attempts") or 0)
 
 
+def _pending(rv_coverage: dict | None, key: str) -> dict | None:
+    retry = ((rv_coverage or {}).get("ai") or {}).get(key)
+    return retry if isinstance(retry, dict) and retry.get("pending") is True else None
+
+
+async def _narrative_attempts(org_id: uuid.UUID, review_id: uuid.UUID) -> int | None:
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+        retry = _pending(rv.coverage if rv is not None else None, "narrative_retry")
+    return int(retry.get("attempts") or 0) if retry else None
+
+
 async def resume_cloud_retries() -> int:
-    """On startup, reschedule cloud-options retries that a restart interrupted, with their remaining
-    attempts. Discovery uses a narrow SECURITY DEFINER lookup (no tenant context yet); each review is
-    then read and updated under its own organization's RLS binding."""
+    """On startup, reschedule background AI retries (cloud options and architecture narrative) that a
+    restart interrupted, with their remaining attempts. Discovery uses a narrow SECURITY DEFINER lookup
+    (no tenant context yet); each review is then read and updated under its own organization's RLS binding."""
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=None, user=None, principal="system:review")
         pending = (await s.execute(sql_text("SELECT id, organization_id FROM acf.pending_cloud_retries()"))).all()
@@ -348,20 +453,29 @@ async def resume_cloud_retries() -> int:
     for review_id, org_id in pending:
         try:
             rebuilt = await _rebuild_cloud_digest(org_id, review_id)
+            narrative_done = await _narrative_attempts(org_id, review_id)
         except Exception:
-            log.exception("could not resume cloud options retry for review %s", review_id)
+            log.exception("could not resume AI retries for review %s", review_id)
             continue
-        if rebuilt is None:
-            continue
-        digest, preferred, done = rebuilt
-        max_attempts = len(ai.CLOUD_RETRY_DELAYS)
-        if done >= max_attempts:  # nothing left to try: settle the state instead of leaving it pending
-            await _update_cloud_retry(
-                org_id, review_id, {"pending": False, "attempts": done, "max_attempts": max_attempts}
-            )
-            continue
-        _spawn(retry_cloud_options(org_id, review_id, digest, preferred, done))
-        resumed += 1
+        if rebuilt is not None:
+            digest, preferred, done = rebuilt
+            max_attempts = len(ai.CLOUD_RETRY_DELAYS)
+            if done >= max_attempts:  # nothing left to try: settle the state instead of leaving it pending
+                await _update_cloud_retry(
+                    org_id, review_id, {"pending": False, "attempts": done, "max_attempts": max_attempts}
+                )
+            else:
+                _spawn(retry_cloud_options(org_id, review_id, digest, preferred, done))
+                resumed += 1
+        if narrative_done is not None:
+            max_attempts = len(ai.NARRATIVE_RETRY_DELAYS)
+            if narrative_done >= max_attempts:
+                await _update_narrative_retry(
+                    org_id, review_id, {"pending": False, "attempts": narrative_done, "max_attempts": max_attempts}
+                )
+            else:
+                _spawn(retry_narrative(org_id, review_id, narrative_done))
+                resumed += 1
     return resumed
 
 

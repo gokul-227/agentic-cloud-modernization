@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cloudOptionsPending, defaultIssueType, isTracker, needsReconnect, skippedSites, ticketRequest } from "./api";
+import { cloudOptionsPending, narrativePending, defaultIssueType, isTracker, needsReconnect, skippedSites, ticketRequest } from "./api";
 
 describe("ticket trackers", () => {
   it("recognises only Jira and Linear as trackers", () => {
@@ -47,5 +47,8 @@ describe("cloud options retry", () => {
     expect(cloudOptionsPending({ status: "completed", coverage: cov(false) })).toBe(false);
     expect(cloudOptionsPending({ status: "running", coverage: cov(true) })).toBe(false);
     expect(cloudOptionsPending(undefined)).toBe(false);
+    const ncov = (pending: boolean) => ({ ai: { narrative_retry: { pending, attempts: 0 } } });
+    expect(narrativePending({ status: "completed", coverage: ncov(true) })).toBe(true);
+    expect(narrativePending({ status: "completed", coverage: ncov(false) })).toBe(false);
   });
 });
