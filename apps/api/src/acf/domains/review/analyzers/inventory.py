@@ -104,8 +104,18 @@ CLOUD_MARKERS = {
         r"provider\s+\"azurerm\"",
         r"resource\s+\"azurerm_",
         r"\"type\"\s*:\s*\"Microsoft\.\w+/",
+        # Bicep resource declarations and .NET Azure SDK packages (manifests are lower-cased).
+        r"\bresource\s+\w+\s+'Microsoft\.\w+/[\w/]+@",
+        r"(?<![\w-])azure\.(?:identity|storage|security|messaging|data|ai|search|monitor|extensions|core|cosmos|resourcemanager)\b",
+        r"microsoft\.azure\.\w+",
     ],
     "gcp": [r"google-cloud-", r"@google-cloud/", r"provider\s+\"google\"", r"resource\s+\"google_", r"firebase"],
+}
+# Cloud deployment descriptors whose presence alone shows the cloud (azd, SAM/CDK, App Engine/Firebase).
+CLOUD_FILES = {
+    "azure": re.compile(r"(^|/)azure\.ya?ml$"),
+    "aws": re.compile(r"(^|/)(samconfig\.toml|cdk\.json)$"),
+    "gcp": re.compile(r"(^|/)(firebase\.json|\.firebaserc|cloudbuild\.ya?ml)$"),
 }
 DATASTORES = {
     "PostgreSQL": r"psycopg|asyncpg|\bpg\b|postgres",
@@ -279,13 +289,21 @@ def iac_tools(paths: list[str]) -> list[str]:
 
 
 def merge_graph(prof: dict[str, object], graph: dict[str, object]) -> None:
-    """Fold the architecture graph's data stores (Compose / Kubernetes / IaC / code) into ``datastores``."""
+    """Fold the architecture graph's data stores (Compose / Kubernetes / IaC / code) into ``datastores``
+    and the clouds of its infrastructure-as-code nodes (Terraform / Bicep / CloudFormation) into
+    ``clouds_detected``."""
     nodes = graph.get("nodes") if isinstance(graph, dict) else None
     found = set(prof.get("datastores") or [])  # type: ignore[call-overload]
+    clouds = set(prof.get("clouds_detected") or [])  # type: ignore[call-overload]
     for n in nodes if isinstance(nodes, list) else []:
         if isinstance(n, dict) and n.get("kind") in ("database", "cache", "search") and n.get("tech"):
             found.add(str(n["tech"]))
+        if isinstance(n, dict) and n.get("iac") and n.get("provider") in CLOUD_MARKERS:
+            paths = [str(e.get("path") or "") for e in n.get("evidence") or [] if isinstance(e, dict)]
+            if not paths or any("/.github/" not in f"/{p}" for p in paths):
+                clouds.add(str(n["provider"]))
     prof["datastores"] = sorted(found)
+    prof["clouds_detected"] = sorted(clouds)
 
 
 def profile(snap: Snapshot) -> dict[str, object]:
@@ -303,10 +321,14 @@ def profile(snap: Snapshot) -> dict[str, object]:
     cloud_text = manifests + "\n".join(
         (f.text or "")[:20000]
         for f in snap.text_files()
-        if f.path.endswith((".tf", ".yml", ".yaml", ".json", ".bicep")) and "/.github/" not in f"/{f.path}"
+        if f.path.endswith((".tf", ".yml", ".yaml", ".json", ".bicep", ".props")) and "/.github/" not in f"/{f.path}"
     )
     frameworks, versions = detect_frameworks(snap)
-    clouds = sorted(c for c, pats in CLOUD_MARKERS.items() if any(re.search(p, cloud_text) for p in pats))
+    clouds = {c for c, pats in CLOUD_MARKERS.items() if any(re.search(p, cloud_text) for p in pats)}
+    clouds |= {
+        c for c, rx in CLOUD_FILES.items() if any(rx.search(p) and "/.github/" not in f"/{p}" for p in snap.files)
+    }
+    clouds = sorted(clouds)
     paths = list(snap.files)
     iac = iac_tools(paths)
     iac_only = bool(langs) and set(langs) <= IAC_LANGS

@@ -1262,9 +1262,25 @@ PROFILE_TECH: list[tuple[str, str]] = [
 ]
 
 
+SPRING_DEFAULT = re.compile(r"(^|/)application\.(properties|ya?ml)$")
+
+
 def _spring_profiles(g: _Graph, snap: Snapshot, env_vals: list[EnvVal]) -> None:
     """Spring ``application-<profile>`` files that each select a different database are alternatives: the
-    database nodes are marked as such, and an app with an active profile keeps only that profile's edge."""
+    database nodes are marked as such and connected to the app with dashed ``alternative`` edges; an app with
+    an active profile keeps a normal edge to that profile's database. Embedded H2 without a datasource URL in
+    ``application.properties`` is the default profile (local runs and tests), not a component to retire."""
+    h2 = next((n for n in g.nodes.values() if n["kind"] == "database" and n["tech"] == "H2"), None)
+    if h2 is not None:
+        defaults = [f for f in snap.text_files() if SPRING_DEFAULT.search(f.path) and "/test/" not in f"/{f.path}"]
+        urls = [
+            m.group(1).lower()
+            for f in defaults
+            if (m := re.search(r"(?m)^\s*(?:spring\.datasource\.url|url)\s*[=:]\s*(.+)$", f.text or ""))
+        ]
+        if defaults and (not urls or any("h2" in u for u in urls)):
+            h2["profile"] = "default"
+            h2["default_profile"] = True
     profiles: dict[str, str] = {}
     for f in snap.text_files():
         m = SPRING_PROFILE.search(f.path)
@@ -1287,16 +1303,38 @@ def _spring_profiles(g: _Graph, snap: Snapshot, env_vals: list[EnvVal]) -> None:
     for n in data:
         n["profile"] = tech_profile[n["tech"]]
         n["alternatives"] = sorted(x["id"] for x in data if x["tech"] != n["tech"])
+    targets = data + ([h2] if h2 is not None and h2.get("default_profile") else [])
+    consumers = sorted({s for (s, t) in g.edges if g.nodes[t] in targets and g.nodes[s]["kind"] in APP_KINDS})
     for (s, t), e in list(g.edges.items()):
         n = g.nodes[t]
-        if n.get("profile") is None or n not in data:
+        if s not in consumers or n not in targets:
             continue
         chosen = {profiles[p] for p in active.get(s, set()) if p in profiles}
-        if chosen and n["tech"] not in chosen:
-            del g.edges[(s, t)]
-        else:
-            e["profile"] = n["profile"]
-            e["alternative"] = not chosen
+        e["profile"] = n["profile"]
+        # Another node of the same tech wired explicitly (e.g. the Kubernetes database) makes this one (e.g. a
+        # Compose-only copy) an alternative deployment of the profile.
+        twin = e["basis"] == "inferred" and any(
+            s2 == s and t2 != t and g.nodes[t2]["tech"] == n["tech"] and e2["basis"] == "declared"
+            for (s2, t2), e2 in g.edges.items()
+        )
+        e["alternative"] = (bool(chosen) and n["tech"] not in chosen) or twin
+        if e["alternative"]:
+            e["kind"] = "alternative"
+            e["basis"] = "inferred"
+    # Profile datastores the app is not wired to (e.g. Compose-only MySQL / PostgreSQL): dashed alternatives.
+    for s in consumers:
+        chosen = {profiles[p] for p in active.get(s, set()) if p in profiles}
+        for n in data:
+            if (s, n["id"]) in g.edges:
+                continue
+            path = str((n.get("evidence") or [{}])[0].get("path") or "")
+            g.edge(s, n["id"], "alternative", "inferred", path)
+            e = g.edges.get((s, n["id"]))
+            if e is not None:
+                e["profile"] = n["profile"]
+                e["alternative"] = not (chosen and n["tech"] in chosen)
+    for n in data:
+        n["profile_active"] = any(t == n["id"] and not e.get("alternative") for (_, t), e in g.edges.items())
 
 
 EMBEDDED_DB = ("H2", "SQLite")
@@ -1328,7 +1366,12 @@ def _finalize_data(g: _Graph) -> None:
     # another node of the same tech only because a driver is in its manifest
     declared = {(s, g.nodes[t]["tech"]) for (s, t), e in g.edges.items() if e["basis"] == "declared"}
     for (s, t), e in list(g.edges.items()):
-        if e["basis"] == "inferred" and g.nodes[t]["kind"] in DATA_KINDS and (s, g.nodes[t]["tech"]) in declared:
+        if (
+            e["basis"] == "inferred"
+            and e["kind"] != "alternative"
+            and g.nodes[t]["kind"] in DATA_KINDS
+            and (s, g.nodes[t]["tech"]) in declared
+        ):
             del g.edges[(s, t)]
     for e in g.edges.values():
         if e.get("protocol"):

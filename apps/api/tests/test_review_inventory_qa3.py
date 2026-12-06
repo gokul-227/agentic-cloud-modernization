@@ -69,6 +69,7 @@ def test_spring_profiles_k8s_binding_and_h2():
         {
             "build.gradle": "dependencies {\n  runtimeOnly 'com.h2database:h2'\n  runtimeOnly 'com.mysql:mysql-connector-j'\n"  # noqa: E501
             "  runtimeOnly 'org.postgresql:postgresql'\n}\n",
+            "src/main/resources/application.properties": "database=h2\n",
             "src/main/resources/application-mysql.properties": "spring.datasource.url=jdbc:mysql://localhost/x\n",
             "src/main/resources/application-postgres.properties": "spring.datasource.url=jdbc:postgresql://localhost/x\n",
             "docker-compose.yml": "services:\n  mysql:\n    image: mysql:9\n  postgres:\n    image: postgres:17\n",
@@ -87,10 +88,12 @@ def test_spring_profiles_k8s_binding_and_h2():
     nodes = {n["id"]: n for n in g["nodes"]}
     edges = {(e["source"], e["target"]): e for e in g["edges"]}
     assert edges[("petclinic", "demo_db")]["basis"] == "declared"
-    assert ("petclinic", "mysql") not in edges and ("petclinic", "postgres") not in edges
+    assert edges[("petclinic", "mysql")]["kind"] == "alternative" and edges[("petclinic", "mysql")]["alternative"]
+    assert edges[("petclinic", "postgres")]["kind"] == "alternative"  # Compose copy of the active profile
+    assert edges[("petclinic", "h2_embedded")]["kind"] == "alternative"  # k8s runs the postgres profile
     assert nodes["mysql"]["profile"] == "mysql" and "postgres" in nodes["mysql"]["alternatives"]
     h2 = next(n for n in g["nodes"] if n["tech"] == "H2")
-    assert h2["embedded"] and not h2["stateful"]
+    assert h2["embedded"] and not h2["stateful"] and h2["default_profile"] and h2["profile"] == "default"
     assert not [f for f in architecture.gaps(g, s) if f.rule_id == "arch.no-db-backup" and "H2" in f.description]
 
 

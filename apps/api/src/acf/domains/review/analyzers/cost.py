@@ -237,6 +237,23 @@ RULES: dict[str, tuple[str, str, str, str, str, dict[str, str]]] = {
             "gcp": "Cloud Storage + Cloud CDN, or Firebase Hosting (free tier available).",
         },
     ),
+    # Variant of cost.cdn-missing (same rule id) for server-rendered frontends: only static assets go to a CDN.
+    "cost.cdn-missing@ssr": (
+        "Web frontend without a CDN for static assets",
+        "medium",
+        "S",
+        "A server-rendered web frontend is part of the architecture but no CDN is declared. Its static assets "
+        "(JavaScript bundles, images, fonts) are served by the application server, which drives compute and "
+        "egress that a CDN cache absorbs; pages still render on the server.",
+        "Put a CDN in front of the app and cache the static asset paths (for Next.js, /_next/static and public/) "
+        "with long lifetimes; keep dynamic pages and API routes on the server.",
+        {
+            "aws": "CloudFront in front of App Runner / ECS (CloudFront has an always-free usage allowance), or "
+            "Amplify Hosting (SSR).",
+            "azure": "Azure Front Door in front of Container Apps / App Service, or Static Web Apps hybrid Next.js.",
+            "gcp": "Cloud CDN on the load balancer in front of Cloud Run, or Firebase App Hosting.",
+        },
+    ),
     "cost.cross-region": (
         "Resources spread across several regions",
         "low",
@@ -504,8 +521,12 @@ def _graph(graph: dict[str, Any], snap: Snapshot, hit, drivers: list[dict[str, o
     )
     frontends = [n for n in nodes if n["kind"] == "frontend"]
     if frontends and not has_cdn and any(n.get("origin") != "inferred" for n in frontends):
+        from acf.domains.review import cloud_map  # local: cloud_map is a consumer of this module's output
+
+        rendered = cloud_map._with_rendering({"nodes": frontends}, snap)["nodes"]
+        server = any(n.get("rendering") == "ssr" for n in rendered)
         for e in paths(frontends):
-            hit("cost.cdn-missing", "", "", 0, ev=e)
+            hit("cost.cdn-missing@ssr" if server else "cost.cdn-missing", "", "", 0, ev=e)
     for kind in ("cache", "queue"):
         techs = {str(n.get("tech")) for n in nodes if n["kind"] == kind and n.get("tech")}
         if len(techs) > 1:
@@ -592,14 +613,14 @@ def analyze(
                 title,
                 desc,
                 rec + " " + " ".join(f"{c.upper()}: {a}" for c, a in clouds.items()),
-                rule,
+                rule.split("@")[0],
                 ev[:25],
                 effort,
             )
         )
         opportunities.append(
             {
-                "rule_id": rule,
+                "rule_id": rule.split("@")[0],
                 "title": title,
                 "impact": impact,
                 "effort": effort,
@@ -745,6 +766,124 @@ _CLOUDS = ("aws", "azure", "gcp")
 _LABEL = {"aws": "AWS", "azure": "Azure", "gcp": "Google Cloud"}
 
 
+LEVEL_ORDER = ("lower", "similar", "higher")
+_STEP = {"lower": -1, "similar": 0, "higher": 1}
+
+
+def _driver(name: str, per_cloud: dict[str, tuple[str, str]]) -> dict[str, Any]:
+    """A cost driver from the shared table: {cloud: (direction, cloud-specific detail)}. Clouds left out are
+    not affected by the driver and do not cite it."""
+    return {"driver": name, "clouds": per_cloud}
+
+
+def cost_drivers(
+    targets: dict[str, Any] | None,
+    invested: list[str] | None = None,
+    requirements_text: str = "",
+    stage: str | None = None,
+) -> list[dict[str, Any]]:
+    """The shared driver table for THIS workload: every driver states its direction per cloud."""
+    clouds = _target_clouds(targets)
+    rows = [r for b in clouds.values() for r in b.get("rows") or []]
+    plat = (targets or {}).get("platform") if isinstance(targets, dict) else None
+    plat_key = plat.get("key") if isinstance(plat, dict) else None
+    kinds = {str(r.get("kind")) for r in rows}
+    out: list[dict[str, Any]] = []
+    if any("SQL Server" in str(r.get("service")) or str(r.get("current")) == "SQL Server" for r in rows):
+        out.append(
+            _driver(
+                "SQL Server licensing",
+                {
+                    "azure": ("lower", "Azure Hybrid Benefit lets existing SQL Server licences with Software "
+                              "Assurance cover Azure SQL."),
+                    "aws": ("higher", "Amazon RDS for SQL Server includes the licence in the instance rate "
+                            "(or needs licence mobility)."),
+                    "gcp": ("higher", "Cloud SQL for SQL Server includes the licence in the instance rate."),
+                },
+            )
+        )  # fmt: skip
+    shape_bursty = bool(BURSTY.search(requirements_text)) or (stage in ("idea", "early"))
+    shape_steady = bool(STEADY.search(requirements_text)) or (bool(kinds & {"worker", "queue"}) and not shape_bursty)
+    if plat_key == "kubernetes":
+        out.append(
+            _driver(
+                "Kubernetes control plane",
+                {
+                    "aws": ("higher", "Amazon EKS bills a control-plane fee for every cluster, every hour."),
+                    "azure": ("lower", "AKS Free tier has no control-plane fee (the Standard tier with an uptime "
+                              "SLA is billed)."),
+                    "gcp": ("similar", "GKE bills a per-cluster management fee, but the monthly free-tier credit "
+                            "covers one zonal or Autopilot cluster; Autopilot bills per pod request."),
+                },
+            )
+        )  # fmt: skip
+    elif plat_key in ("containers", None) and kinds & {"service", "frontend"} and shape_bursty and not shape_steady:
+        out.append(
+            _driver(
+                "Bursty / low-traffic containers",
+                {
+                    "aws": ("higher", "ECS on Fargate tasks bill while running and do not scale to zero; App "
+                            "Runner can pause provisioned instances but keeps a memory charge."),
+                    "azure": ("lower", "Azure Container Apps scales to zero and includes a monthly free grant."),
+                    "gcp": ("lower", "Cloud Run scales to zero and includes a monthly free grant."),
+                },
+            )
+        )  # fmt: skip
+    elif plat_key == "serverless":
+        same = "Functions bill per request and duration with a monthly free allowance."
+        out.append(_driver("Serverless functions", {c: ("similar", same) for c in _CLOUDS}))
+    if shape_steady:
+        out.append(
+            _driver(
+                "Steady always-on load",
+                {
+                    "aws": ("similar", "Savings Plans / Reserved Instances apply to always-on capacity."),
+                    "azure": ("similar", "Reservations and savings plans apply to always-on capacity."),
+                    "gcp": ("similar", "Committed use discounts apply to always-on capacity."),
+                },
+            )
+        )
+    if any(
+        str(r.get("kind")) == "database" and "Cosmos" in str(r.get("service"))
+        for r in clouds.get("azure", {}).get("rows") or []
+    ):
+        out.append(
+            _driver(
+                "Key-value / document database",
+                {
+                    "azure": ("higher", "Azure Cosmos DB provisioned throughput bills a minimum RU/s even when idle "
+                              "(serverless mode avoids it for small workloads)."),
+                    "aws": ("similar", "DynamoDB on-demand bills per request."),
+                    "gcp": ("similar", "Firestore bills per operation with a daily free quota."),
+                },
+            )
+        )  # fmt: skip
+    if "ai" in kinds:
+        same = "Model APIs bill per token; model choice drives cost more than the cloud."
+        out.append(_driver("AI model usage", {c: ("similar", same) for c in _CLOUDS}))
+    current = [c for c in invested or [] if c in _CLOUDS]
+    if current:
+        names = " and ".join(_LABEL[c] for c in current)
+        per: dict[str, tuple[str, str]] = {}
+        for c in _CLOUDS:
+            if c in current and len(current) == 1:
+                per[c] = ("lower", f"Already on {_LABEL[c]}: staying avoids one-off cross-cloud migration cost.")
+            elif c in current:
+                others = " and ".join(_LABEL[o] for o in current if o != c)
+                per[c] = (
+                    "similar",
+                    f"Partly on {_LABEL[c]}: consolidating here still moves the {others} parts across clouds.",
+                )
+            else:
+                per[c] = (
+                    "higher",
+                    f"Moving away from {names} adds one-off migration cost: data transfer out (egress), a period "
+                    "of dual running and re-implementing infrastructure as code.",
+                )
+        out.append(_driver(f"Migration from existing {names} investment", per))
+    return out
+
+
 def relative_costs(
     targets: dict[str, Any] | None,
     profile: dict[str, Any] | None,
@@ -752,111 +891,39 @@ def relative_costs(
     requirements_text: str = "",
     stage: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """{cloud: {"level": lower|similar|higher, "reasoning", "drivers": [...]}} from rules only."""
-    profile = profile or {}
-    clouds = _target_clouds(targets)
-    rows = [r for b in clouds.values() for r in b.get("rows") or []]
-    plat = (targets or {}).get("platform") if isinstance(targets, dict) else None
-    plat_key = plat.get("key") if isinstance(plat, dict) else None
-    kinds = {str(r.get("kind")) for r in rows}
-    drivers: list[dict[str, Any]] = []
+    """{cloud: {"level": lower|similar|higher, "score", "reasoning", "drivers": [...]}} from rules only.
 
-    def drive(name: str, effects: dict[str, str], detail: str) -> None:
-        drivers.append({"driver": name, "effects": effects, "detail": detail})
-
-    sqlserver = any("SQL Server" in str(r.get("service")) for r in rows) or any(
-        "SQL Server" == str(r.get("current")) for r in rows
-    )
-    if sqlserver:
-        drive(
-            "SQL Server licensing",
-            {"azure": "lower", "aws": "higher", "gcp": "higher"},
-            "SQL Server licences: Azure Hybrid Benefit lets existing licences with Software Assurance cover Azure SQL; "
-            "Amazon RDS for SQL Server and Cloud SQL for SQL Server include the licence in the instance rate "
-            "(or need licence mobility).",
-        )
-    shape_bursty = bool(BURSTY.search(requirements_text)) or (stage in ("idea", "early"))
-    shape_steady = bool(STEADY.search(requirements_text)) or (bool(kinds & {"worker", "queue"}) and not shape_bursty)
-    if plat_key == "kubernetes":
-        drive(
-            "Kubernetes control plane",
-            {"aws": "higher", "azure": "lower"},
-            "AKS Free tier has no control-plane fee; Amazon EKS bills every cluster per hour; GKE's monthly free-tier "
-            "credit covers one zonal or Autopilot cluster.",
-        )
-    elif plat_key in ("containers", None) and kinds & {"service", "frontend"} and shape_bursty and not shape_steady:
-        drive(
-            "Bursty / low-traffic containers",
-            {"aws": "higher", "gcp": "lower", "azure": "lower"},
-            "Workload looks bursty or early-stage: Cloud Run and Azure Container Apps scale to zero and include a "
-            "monthly free grant; ECS on Fargate tasks bill while running and do not scale to zero (App Runner can "
-            "pause provisioned instances but keeps a memory charge).",
-        )
-    elif plat_key == "serverless":
-        drive(
-            "Serverless functions",
-            {},
-            "Functions bill per request and duration on all three clouds with monthly free allowances; "
-            "no cloud is structurally cheaper for this shape.",
-        )
-    if shape_steady:
-        drive(
-            "Steady always-on load",
-            {},
-            "Always-on services and data stores: Savings Plans / Reserved Instances (AWS), reservations and "
-            "savings plans (Azure) and committed use discounts (Google Cloud) all apply; commitments, not the "
-            "cloud, decide the level.",
-        )
-    if any(
-        str(r.get("kind")) == "database" and "Cosmos" in str(r.get("service"))
-        for r in clouds.get("azure", {}).get("rows") or []
-    ):
-        drive(
-            "Key-value / document database",
-            {"azure": "higher"},
-            "Azure Cosmos DB provisioned throughput bills a minimum RU/s per container or database even when idle; "
-            "DynamoDB on-demand and Firestore bill per request.",
-        )
-    if "ai" in kinds:
-        drive(
-            "AI model usage",
-            {},
-            "Model APIs bill per token on all three clouds; model choice drives cost more than the cloud.",
-        )
-    for c in invested or []:
-        if c in _CLOUDS:
-            others = {o: "higher" for o in _CLOUDS if o != c}
-            drive(
-                f"Existing {_LABEL[c]} investment",
-                {c: "lower", **others},
-                "Moving off the current cloud adds data transfer out (egress) for the migration, a period of dual "
-                "running and re-implementing IaC; staying avoids these one-off and transition costs.",
-            )
-    net = {
-        c: sum(1 if d["effects"].get(c) == "higher" else -1 if d["effects"].get(c) == "lower" else 0 for d in drivers)
-        for c in _CLOUDS
-    }
-    lo, hi = min(net.values()), max(net.values())
+    One consistent comparison: each cloud's score is the sum of its driver directions (lower -1, similar 0,
+    higher +1) from the shared driver table. Levels rank the scores: the unique cheapest cloud is "lower" and
+    the unique most expensive "higher"; clouds tied at the bottom (top) are "lower" ("higher") only when one of
+    their own drivers says so, otherwise "similar"; all equal is "similar" everywhere. The reasoning of a cloud
+    cites only drivers that apply to it, with that cloud's direction."""
+    drivers = cost_drivers(targets, invested, requirements_text, stage)
+    score = {c: sum(_STEP[d["clouds"][c][0]] for d in drivers if c in d["clouds"]) for c in _CLOUDS}
+    lo, hi = min(score.values()), max(score.values())
     out: dict[str, dict[str, Any]] = {}
     for c in _CLOUDS:
-        level = "similar" if lo == hi else "lower" if net[c] == lo else "higher" if net[c] == hi else "similar"
-        mine = [d for d in drivers if d["effects"].get(c)]
-        neutral = [d for d in drivers if not d["effects"]]
+        mine = [(d["driver"], *d["clouds"][c]) for d in drivers if c in d["clouds"]]
+        own = {direction for _, direction, _ in mine}
+        level = "similar"
+        if lo < hi and score[c] == lo and (list(score.values()).count(lo) == 1 or "lower" in own):
+            level = "lower"
+        elif lo < hi and score[c] == hi and (list(score.values()).count(hi) == 1 or "higher" in own):
+            level = "higher"
         if mine:
-            reasoning = " ".join(f"{d['driver']} ({d['effects'][c]}): {d['detail']}" for d in mine)
-        elif neutral:
-            reasoning = " ".join(f"{d['driver']}: {d['detail']}" for d in neutral)
+            reasoning = " ".join(f"{name} ({direction}): {detail}" for name, direction, detail in mine)
         else:
-            reasoning = (
-                "No pricing-model difference between the clouds for the mapped services; cost depends on usage, "
-                "sizing and commitments."
-            )
+            reasoning = NO_DRIVER
         out[c] = {
             "level": level,
+            "score": score[c],
             "reasoning": reasoning,
-            "drivers": [
-                {"driver": d["driver"], "effect": d["effects"].get(c, "neutral"), "detail": d["detail"]}
-                for d in drivers
-            ],
+            "drivers": [{"driver": n, "effect": dr, "detail": dt} for n, dr, dt in mine],
         }
     return out
+
+
+NO_DRIVER = (
+    "No pricing-model difference between the clouds for the mapped services; cost depends on usage, sizing and "
+    "commitments."
+)

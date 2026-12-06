@@ -98,7 +98,7 @@ export function CloudOptions({ view, aiReason }: { view: CloudView; aiReason?: s
           {copy && (
             <div className="mb-3 space-y-1 text-sm">
               <p>
-                <span className="font-semibold">{copy.heading}</span> {copy.reason}
+                <span className="font-semibold">{copy.heading}</span> {view.lowConfidence && <Badge tone="amber">Low confidence</Badge>} {copy.reason}
               </p>
               {copy.note && <p className="text-slate-600 dark:text-slate-400">{copy.note}</p>}
             </div>
@@ -140,7 +140,7 @@ export function CloudOptions({ view, aiReason }: { view: CloudView; aiReason?: s
           </p>
           {copy && (
             <p className="mb-3 text-sm">
-              <span className="font-semibold">{copy.heading}</span> {copy.reason ?? copy.note}
+              <span className="font-semibold">{copy.heading}</span> {view.lowConfidence && <Badge tone="amber">Low confidence</Badge>} {copy.reason ?? copy.note}
             </p>
           )}
           {view.ranking && <RankingPanel ranking={view.ranking} showCosts />}

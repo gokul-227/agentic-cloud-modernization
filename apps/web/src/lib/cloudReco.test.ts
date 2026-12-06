@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { architectureView, existingResource, targetClouds } from "./architecture";
-import { cloudView } from "./cloudOptions";
+import { cloudView, recommendationCopy } from "./cloudOptions";
 import { costView } from "./costView";
 
 const graph = {
@@ -70,5 +70,28 @@ describe("deterministic ranking", () => {
     expect(v.recommended).toBe("gcp");
     expect(v.source).toBe("ai_override");
     expect(cloudView({ cloud_recommendation: { recommended: "oracle" } }, null).ranking).toBeNull();
+  });
+});
+
+describe("low-confidence cloud recommendation", () => {
+  const ranked = (["aws", "azure", "gcp"] as const).map((c) => ({ cloud: c, score: 1, signals: [] }));
+  it("shows no single pick when the ranking is undecided", () => {
+    const v = cloudView(
+      {
+        ai: { cloud_options: {}, recommended_cloud: null, undecided: true, confidence: "low", recommendation_reason: "No strong preference: any of the three clouds fits this workload." },
+        cloud_recommendation: { recommended: null, undecided: true, leading: "aws", confidence: "low", invested: [], ranked, notes: [], reason: "No strong preference" },
+      },
+      null,
+    );
+    expect(v.recommended).toBeNull();
+    expect(v.undecided).toBe(true);
+    expect(v.lowConfidence).toBe(true);
+    expect(v.ranking?.undecided).toBe(true);
+    expect(recommendationCopy(v)?.heading).toContain("No strong preference");
+  });
+  it("marks a preference-driven pick as low confidence", () => {
+    const v = cloudView({ cloud_recommendation: { recommended: "azure", undecided: false, confidence: "low", invested: [], ranked, notes: [], reason: "Low confidence" } }, "azure");
+    expect(v.recommended).toBe("azure");
+    expect(recommendationCopy(v)?.heading).toBe("Our recommendation: Azure (low confidence).");
   });
 });

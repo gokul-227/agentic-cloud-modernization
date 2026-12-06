@@ -244,7 +244,7 @@ async def test_failed_summary_call_is_retried_in_background(client, make_user, m
     assert cov["review_retry"]["succeeded"] is True and cov["review_retry"]["attempts"] == 1
     assert rv["summary"] == "A shop for things." and cov["used"] is True
     assert cov["cloud_retry"]["pending"] is False
-    assert rv["profile"]["ai"]["recommended_cloud"] == "gcp"
+    assert rv["profile"]["ai"]["recommended_cloud"] is None  # requirements without cloud signals: no single pick
     # The AI returned no feature findings or suggestions: features stay "not analysed" (null, not 100).
     assert "requirements" not in rv["coverage"]["not_analysed"] and "features" in rv["coverage"]["not_analysed"]
     assert rv["scores"]["features"] is None and rv["scores"]["architecture"] is None

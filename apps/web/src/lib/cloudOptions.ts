@@ -35,11 +35,16 @@ export type CloudView = {
   ranking: Ranking | null;
   /** "deterministic" | "deterministic+ai" | "ai_override" when known. */
   source: string | null;
+  /** Rule-based confidence is low: the evidence does not clearly favour one cloud. */
+  lowConfidence: boolean;
+  /** Low confidence and no preference: no single cloud is recommended; all three are presented equally. */
+  undecided: boolean;
 };
 export type RankSignal = { id: string; cloud: CloudKey; category: string; weight: number; detail: string };
 export type CostLevel = { level: "lower" | "similar" | "higher"; reasoning: string };
 export type Ranking = {
-  recommended: CloudKey;
+  recommended: CloudKey | null;
+  undecided: boolean;
   confidence: string;
   invested: CloudKey[];
   ranked: { cloud: CloudKey; score: number; signals: RankSignal[] }[];
@@ -51,7 +56,8 @@ export type Ranking = {
 const LEVELS = ["lower", "similar", "higher"];
 function rankingOf(raw: unknown): Ranking | null {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  if (!isKey(r.recommended)) return null;
+  const undecided = r.undecided === true;
+  if (!isKey(r.recommended) && !undecided) return null;
   const arr = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
   const costsRaw = (r.relative_cost ?? {}) as Record<string, { level?: string; reasoning?: string }>;
   const costs: Ranking["costs"] = {};
@@ -60,7 +66,8 @@ function rankingOf(raw: unknown): Ranking | null {
     if (c && LEVELS.includes(String(c.level))) costs[k] = { level: c.level as CostLevel["level"], reasoning: String(c.reasoning ?? "") };
   }
   return {
-    recommended: r.recommended,
+    recommended: isKey(r.recommended) ? r.recommended : null,
+    undecided,
     confidence: String(r.confidence ?? ""),
     invested: arr<string>(r.invested).filter(isKey),
     ranked: arr<{ cloud: unknown; score: unknown; signals: unknown }>(r.ranked)
@@ -84,7 +91,9 @@ export function cloudView(profile: Record<string, unknown>, targetCloud: string 
     if (o && typeof o.overview === "string") options[k] = { ...o, components: o.components ?? [], migration_steps: o.migration_steps ?? [] };
   }
   const ranking = rankingOf(profile.cloud_recommendation);
-  const recommended = isKey(ai.recommended_cloud) ? ai.recommended_cloud : (ranking?.recommended ?? null);
+  const undecided = ai.undecided === true || (!!ranking?.undecided && !isKey(ai.recommended_cloud));
+  const recommended = undecided ? null : isKey(ai.recommended_cloud) ? ai.recommended_cloud : (ranking?.recommended ?? null);
+  const confidence = typeof ai.confidence === "string" ? ai.confidence : (ranking?.confidence ?? "");
   const preferred = isKey(targetCloud) ? targetCloud : null;
   const mappingRaw = (profile.cloud_mapping as { rows?: MappingRow[] } | undefined)?.rows;
   const hasOptions = Object.keys(options).length > 0;
@@ -105,16 +114,20 @@ export function cloudView(profile: Record<string, unknown>, targetCloud: string 
     legacy,
     ranking,
     source: typeof ai.recommendation_source === "string" ? ai.recommendation_source : ranking && !isKey(ai.recommended_cloud) ? "deterministic" : null,
+    lowConfidence: undecided || confidence === "low" || confidence === "weak",
+    undecided,
   };
 }
 
 export const RECOMMENDATION_HEADING = "Our recommendation";
+export const NO_PREFERENCE_HEADING = "No strong preference: any of the three clouds fits.";
 
 /** Copy for the recommendation line. When it differs from the customer's preference, the note
  * explains why, using the rationale from the review data. */
 export function recommendationCopy(view: CloudView): { heading: string; reason: string | null; note: string | null } | null {
+  if (view.undecided) return { heading: `${RECOMMENDATION_HEADING}: ${NO_PREFERENCE_HEADING}`, reason: view.reason, note: null };
   if (!view.recommended) return null;
-  const heading = `${RECOMMENDATION_HEADING}: ${CLOUD_NAME[view.recommended]}.`;
+  const heading = `${RECOMMENDATION_HEADING}: ${CLOUD_NAME[view.recommended]}${view.lowConfidence ? " (low confidence)" : ""}.`;
   if (view.preferred && view.preferred !== view.recommended) {
     const why = `You prefer ${CLOUD_NAME[view.preferred]}; here is why we suggest ${CLOUD_NAME[view.recommended]}`;
     return { heading, reason: null, note: view.reason ? `${why}: ${view.reason}` : `${why}.` };

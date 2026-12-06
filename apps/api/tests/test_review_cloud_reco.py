@@ -54,7 +54,8 @@ def test_investment_wins_over_stack_affinity_and_preference_counts():
 
 def test_recommendations_differ_by_stack_not_always_aws():
     compose = {"nodes": [{"id": "api", "kind": "service", "name": "api", "tech": "Python", "origin": "compose"}]}
-    assert cloud_reco.recommend({"has_docker": True}, compose, None, [], None)["recommended"] == "gcp"
+    shape_only = cloud_reco.recommend({"has_docker": True}, compose, None, [], None)
+    assert shape_only["recommended"] is None and shape_only["undecided"] and shape_only["confidence"] == "low"
     funcs = {"nodes": [{"id": "f", "kind": "function", "name": "f", "tech": "Lambda"}]}
     snap = load_zip(make_zip({"package.json": '{"dependencies": {"@aws-sdk/client-dynamodb": "3"}}'}))
     assert cloud_reco.recommend({}, funcs, snap, [], None)["recommended"] == "aws"
@@ -110,7 +111,7 @@ def test_justified_override_accepted_only_without_investment_conflict():
     reco = cloud_reco.recommend(profile, compose, None, reqs, None)
     assert reco["recommended"] == "aws"  # skills (+3) beat the Cloud Run workload signal (+1)
     det = _det(reco)
-    data = {**GOOD, "override_justification": "[workload.scale_to_zero] traffic is very spiky; Cloud Run fits."}
+    data = {**GOOD, "override_justification": "[workload.containers_gcp] traffic is very spiky; Cloud Run fits."}
     out = ai.validate_cloud_options(data, None, det)
     assert out["recommended_cloud"] == "gcp" and out["recommendation_source"] == "ai_override"
     # Invested in Azure: a cited signal still cannot move the pick away from the existing cloud.

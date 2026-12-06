@@ -180,11 +180,16 @@ async def test_rate_limited_cloud_options_retry_in_background(client, make_user,
     retry = rv["coverage"]["ai"]["cloud_retry"]
     assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
     assert rv["coverage"]["ai"]["partial"] is False
-    assert rv["profile"]["ai"]["recommended_cloud"] == "gcp" and set(rv["profile"]["ai"]["cloud_options"]) == {
-        "aws",
-        "azure",
-        "gcp",
-    }
+    assert (
+        rv["profile"]["ai"]["recommended_cloud"] is None
+        and rv["profile"]["ai"]["undecided"]
+        and set(rv["profile"]["ai"]["cloud_options"])
+        == {
+            "aws",
+            "azure",
+            "gcp",
+        }
+    )
 
 
 async def test_pending_cloud_retry_resumes_on_startup(client, make_user, monkeypatch):
@@ -239,7 +244,7 @@ async def test_pending_cloud_retry_resumes_on_startup(client, make_user, monkeyp
             break
     retry = rv["coverage"]["ai"]["cloud_retry"]
     assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
-    assert rv["profile"]["ai"]["recommended_cloud"] == "gcp"
+    assert rv["profile"]["ai"]["recommended_cloud"] is None  # no evidence: no single pick
     assert state["digests"][0] == state["digests"][-1]  # the rebuilt prompt matches the original
 
     # Exhausted retries are settled rather than left pending forever.
