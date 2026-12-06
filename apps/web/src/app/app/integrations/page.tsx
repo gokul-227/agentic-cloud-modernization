@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { Badge, Button, Card, ErrorNotice, Loading, PageHeader, Table, Td, fmtDate } from "@/components/ui";
 import { CloudConnect } from "@/components/cloud/CloudConnect";
-import { API_URL, api, isTracker, type Connector, type Integration, type Tracker } from "@/lib/api";
+import { API_URL, api, isTracker, needsReconnect, skippedSites, type Connector, type Integration, type Tracker } from "@/lib/api";
 import { CLOUD_PROVIDERS, type CloudProvider } from "@/lib/cloud";
 import type { SlackUserLink } from "@/lib/slack";
 
@@ -111,6 +111,11 @@ export default function IntegrationsHub() {
       />
       <div className="space-y-6">
         {params?.get("connected") && <p className="rounded-md bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">Connected {params.get("connected")}.</p>}
+        {skippedSites(params).length > 0 && (
+          <p role="alert" className="rounded-md bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+            Skipped {skippedSites(params).join(", ")}: already connected to another organization. Disconnect it there first, then reconnect here.
+          </p>
+        )}
         {params?.get("error") && <p className="rounded-md bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">Connection failed: {params.get("error")?.replaceAll("_", " ")}.</p>}
         <ErrorNotice error={connectGithub.error ?? connectSlack.error ?? connectTracker.error} />
         <Card title="Connected">
@@ -124,7 +129,20 @@ export default function IntegrationsHub() {
                 <tr key={i.id}>
                   <Td>{i.provider}</Td>
                   <Td>{i.display_name}</Td>
-                  <Td><Badge tone={i.status === "active" ? "green" : "amber"}>{i.status}</Badge></Td>
+                  <Td>
+                    {needsReconnect(i) ? (
+                      <span className="flex items-center gap-2">
+                        <Badge tone="amber">Reconnect</Badge>
+                        {isTracker(i.provider) && (
+                          <Button variant="ghost" onClick={() => connectTracker.mutate(i.provider as Tracker)} disabled={connectTracker.isPending}>
+                            Reconnect
+                          </Button>
+                        )}
+                      </span>
+                    ) : (
+                      <Badge tone={i.status === "active" ? "green" : "amber"}>{i.status}</Badge>
+                    )}
+                  </Td>
                   <Td className="text-slate-500">{fmtDate(i.created_at)}</Td>
                   <Td className="text-right"><Button variant="ghost" onClick={() => disconnect.mutate(i.id)}>Disconnect</Button></Td>
                 </tr>

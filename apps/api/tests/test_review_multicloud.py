@@ -121,11 +121,11 @@ async def test_review_partial_when_cloud_call_fails(monkeypatch):
         raise NoModelAvailable("groq: HTTP 429 rate_limit_exceeded")
 
     monkeypatch.setattr(ai, "complete_json", fake)
-    monkeypatch.setattr(ai, "CLOUD_RETRY_DELAY", 0)
     _, extra, _ = await ai.review(get_settings(), None, [("PRD", "x")], {}, [], "idea", "aws", [])
-    assert n["calls"] == 3  # rate limited: one retry, then reported as partial
+    assert n["calls"] == 2  # rate limited: no inline wait or retry, reported as partial
     assert extra["summary"] == "A shop." and "cloud_options" not in extra
     assert "429" in extra["partial"]
+    assert extra["cloud_retry"]["preferred"] == "aws" and "Product stage" in extra["cloud_retry"]["digest"]
 
     async def garbage(settings, system, user, *, max_tokens=6000):
         return ({"cloud_options": {}} if "THREE" in system else FIRST), "groq:test"
@@ -133,3 +133,54 @@ async def test_review_partial_when_cloud_call_fails(monkeypatch):
     monkeypatch.setattr(ai, "complete_json", garbage)
     _, extra, _ = await ai.review(get_settings(), None, [("PRD", "x")], {}, [], "idea", "aws", [])
     assert extra["partial"].startswith("cloud options unavailable") and "target_architecture" not in extra
+    assert "cloud_retry" not in extra  # invalid output is not retried in the background
+
+
+async def test_rate_limited_cloud_options_retry_in_background(client, make_user, monkeypatch):
+    from acf.domains.review import engine
+    from tests.test_reviews_api import setup_project, wait_review
+
+    state = {"cloud_calls": 0, "fail_until": 2}
+
+    async def fake(settings, system, user, *, max_tokens=6000):
+        if "THREE" not in system:
+            return FIRST, "groq:test"
+        state["cloud_calls"] += 1
+        if state["cloud_calls"] <= state["fail_until"]:
+            raise NoModelAvailable("groq: HTTP 429 rate_limit_exceeded")
+        return GOOD, "groq:test"
+
+    monkeypatch.setattr(ai, "complete_json", fake)
+    monkeypatch.setattr(engine, "providers", lambda s: ["groq"])
+    monkeypatch.setattr(ai, "CLOUD_RETRY_DELAYS", (0.3, 0.3, 0.3))
+    u = await make_user("aicr")
+    pid = await setup_project(u)
+    src = await client.post(
+        f"/api/v1/projects/{pid}/sources/requirements",
+        headers=u.h(),
+        json={"name": "Spec", "content": "Users can sign up, log in and buy products from the shop."},
+    )
+    assert src.status_code == 201, src.text
+    rv = (await client.post(f"/api/v1/projects/{pid}/reviews", json={}, headers=u.h())).json()
+    rv = await wait_review(u, rv["id"])
+    assert rv["status"] == "completed"
+    cov = rv["coverage"]["ai"]
+    assert cov["partial"] is True and cov["cloud_retry"]["pending"] is True and cov["cloud_retry"]["attempts"] == 0
+    assert "cloud_options" not in (rv["profile"].get("ai") or {})
+    assert "digest" not in str(rv["coverage"])  # the prompt is never persisted
+
+    import asyncio
+
+    for _ in range(60):
+        await asyncio.sleep(0.1)
+        rv = (await client.get(f"/api/v1/reviews/{rv['id']}", headers=u.h())).json()
+        if not rv["coverage"]["ai"]["cloud_retry"]["pending"]:
+            break
+    retry = rv["coverage"]["ai"]["cloud_retry"]
+    assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
+    assert rv["coverage"]["ai"]["partial"] is False
+    assert rv["profile"]["ai"]["recommended_cloud"] == "gcp" and set(rv["profile"]["ai"]["cloud_options"]) == {
+        "aws",
+        "azure",
+        "gcp",
+    }

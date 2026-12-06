@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultIssueType, isTracker, ticketRequest } from "./api";
+import { cloudOptionsPending, defaultIssueType, isTracker, needsReconnect, skippedSites, ticketRequest } from "./api";
 
 describe("ticket trackers", () => {
   it("recognises only Jira and Linear as trackers", () => {
@@ -24,5 +24,28 @@ describe("ticket trackers", () => {
     expect(defaultIssueType([t("Story"), t("bug")])?.name).toBe("bug");
     expect(defaultIssueType([t("Story")])?.name).toBe("Story");
     expect(defaultIssueType([])).toBeUndefined();
+  });
+});
+
+describe("tracker reconnect and skipped sites", () => {
+  it("flags integrations that need a reconnect", () => {
+    expect(needsReconnect({ status: "needs_reconnect" })).toBe(true);
+    expect(needsReconnect({ status: "active" })).toBe(false);
+  });
+
+  it("reads skipped site names from the callback query", () => {
+    expect(skippedSites(new URLSearchParams("connected=jira&skipped=acme%2Cacme-eu"))).toEqual(["acme", "acme-eu"]);
+    expect(skippedSites(new URLSearchParams("connected=jira"))).toEqual([]);
+    expect(skippedSites(null)).toEqual([]);
+  });
+});
+
+describe("cloud options retry", () => {
+  it("is pending only for a completed review with a pending retry", () => {
+    const cov = (pending: boolean) => ({ ai: { cloud_retry: { pending, attempts: 1 } } });
+    expect(cloudOptionsPending({ status: "completed", coverage: cov(true) })).toBe(true);
+    expect(cloudOptionsPending({ status: "completed", coverage: cov(false) })).toBe(false);
+    expect(cloudOptionsPending({ status: "running", coverage: cov(true) })).toBe(false);
+    expect(cloudOptionsPending(undefined)).toBe(false);
   });
 });

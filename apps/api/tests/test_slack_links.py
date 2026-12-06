@@ -140,6 +140,24 @@ async def test_read_only_link_and_removed_member(client, make_user, slack_app): 
     assert "Link your Slack account first" in public["text"] and "review" not in public["text"]
 
 
+async def test_member_leaving_drops_slack_links(client, make_user, slack_app):  # noqa: F811
+    owner, viewer = await make_user("slq"), await make_user("slw")
+    await setup_project(owner)
+    await connect(client, owner, "code-T0LNKG")
+    await _invite(client, owner, viewer, "read_only")
+    await link_user(client, viewer, slack_app, slack_user="U4", team="T0LNKG")
+    assert len((await client.get("/api/v1/integrations/slack/links", headers=owner.h())).json()) == 1
+
+    # The sole owner cannot leave; a member can, without members:manage.
+    assert (await client.delete("/api/v1/members/me", headers=owner.h())).status_code == 409
+    assert (await client.delete("/api/v1/members/me", headers=viewer.h())).status_code == 204
+    assert (await client.get("/api/v1/integrations/slack/links", headers=owner.h())).json() == []
+    events = (await client.get("/api/v1/audit-events", headers=owner.h())).json()["items"]
+    unlinked = [e for e in events if e["action"] == "slack.user_unlinked"]
+    assert unlinked and unlinked[0]["details"]["reason"] == "member_left"
+    assert any(e["action"] == "member.left" for e in events)
+
+
 async def test_relink_moves_identity_to_new_account(client, make_user, slack_app):  # noqa: F811
     owner, dev = await make_user("slr"), await make_user("sls")
     await setup_project(owner)

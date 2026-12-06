@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from functools import partial
 
 from sqlalchemy import select
 
@@ -38,7 +39,10 @@ async def scan_for_review(
         if provider == "aws":
             raw = cfg.get("regions")
             regions = [str(r) for r in raw] if isinstance(raw, list) and raw else ["us-east-1"]
-            findings, stats = await asyncio.to_thread(aws.scan, str(cfg["role_arn"]), external_id, regions)
+            allow = cfg.get("region_mode") == "allowlist"  # explicit regions: scan only those
+            findings, stats = await asyncio.to_thread(
+                partial(aws.scan, allowlist=allow), str(cfg["role_arn"]), external_id, regions
+            )
         elif provider == "azure":
             findings, stats = await federated.azure_scan(settings, cfg, integration_id)
         else:
