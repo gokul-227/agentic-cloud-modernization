@@ -927,3 +927,54 @@ NO_DRIVER = (
     "No pricing-model difference between the clouds for the mapped services; cost depends on usage, sizing and "
     "commitments."
 )
+
+
+USAGE_KINDS = {
+    "function": "Serverless functions (billed per request and duration)",
+    "ai": "AI model APIs (billed per token / request)",
+    "storage": "Object storage (billed per GB stored and requests)",
+    "email": "Email delivery (billed per message)",
+    "cdn": "CDN / static hosting (billed per GB and request)",
+    "frontend": "Static frontend hosting / CDN (billed per GB and request)",
+}
+
+
+def requirements_cost(targets: dict[str, Any] | None, relative: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """``profile.cost`` for a requirements-only review: drivers from the proposed architecture's components
+    (always-on vs usage-billed) and, per cloud, the relative level and drivers of the shared driver table
+    (the same ``relative_costs`` the cloud options use, so levels agree). No prices."""
+    clouds = _target_clouds(targets)
+    rows = next((b.get("rows") or [] for b in clouds.values() if b.get("rows")), [])
+    by_kind: dict[str, int] = {}
+    for r in rows:
+        if isinstance(r, dict):
+            k = str(r.get("kind"))
+            by_kind[k] = by_kind.get(k, 0) + 1
+    drivers: list[dict[str, object]] = []
+    always_on = sum(by_kind.get(k, 0) for k in ("service", "worker", "database", "cache", "queue", "search"))
+    if always_on:
+        drivers.append(
+            {
+                "driver": "Always-on components (services, workers, data stores)",
+                "count": always_on,
+                "source": "proposed architecture",
+                "level": "fixed",
+            }
+        )
+    for kind, label in USAGE_KINDS.items():
+        if by_kind.get(kind):
+            drivers.append(
+                {"driver": label, "count": by_kind[kind], "source": "proposed architecture", "level": "usage"}
+            )
+    by_cloud = {
+        c: {"level": v.get("level"), "drivers": list(v.get("drivers") or []), "reasoning": v.get("reasoning")}
+        for c, v in (relative or {}).items()
+        if c in _CLOUDS and isinstance(v, dict)
+    }
+    return {
+        "source": "requirements",
+        "note": "Relative cost levels and drivers of the proposed architecture only; no prices are estimated.",
+        "drivers": drivers,
+        "opportunities": [],
+        "by_cloud": by_cloud,
+    }

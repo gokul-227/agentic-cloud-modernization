@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { architectureView, existingResource, kindStyle, mermaidId, styleMermaid, truncationNotice } from "./architecture";
+import { architectureView, demoNotice, existingResource, kindStyle, mermaidId, styleMermaid, truncationNotice } from "./architecture";
 
 const graph = {
   nodes: [
@@ -106,5 +106,14 @@ describe("architecture extras", () => {
   it("detects existing resources", () => {
     expect(existingResource("current: Amazon RDS")).toEqual({ existing: true, service: "Amazon RDS" });
     expect(existingResource("Cloud SQL")).toEqual({ existing: false, service: "Cloud SQL" });
+  });
+});
+
+describe("demoNotice", () => {
+  it("reports hidden demo manifests and nothing otherwise", () => {
+    expect(demoNotice({ manifests: 9, hidden: 9, label: "9 demo manifests hidden" })).toBe("9 demo manifests hidden");
+    expect(demoNotice({ manifests: 1 })).toBe("1 demo manifest hidden");
+    expect(demoNotice(undefined)).toBeNull();
+    expect(demoNotice({ manifests: 0 })).toBeNull();
   });
 });

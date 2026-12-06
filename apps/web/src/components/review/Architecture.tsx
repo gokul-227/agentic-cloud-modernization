@@ -69,6 +69,11 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
           {notice}
         </p>
       )}
+      {view.demoHidden && (
+        <p role="note" className="mb-3 text-xs text-slate-500">
+          {view.demoHidden} (example, demo and sample manifests are not part of the product graph).
+        </p>
+      )}
       <div role="tablist" aria-label="Architecture view" className="mb-4 flex gap-1 border-b border-slate-200 dark:border-slate-800">
         {tabs.map((k) => (
           <button

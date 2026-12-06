@@ -19,7 +19,11 @@ export type CostOpportunity = {
   clouds: Partial<Record<CostCloud, string>>;
 };
 export type PricingRow = { name: string; service: string; pricing: string };
+export type CloudCostDriver = { driver: string; effect: string; detail: string };
+export type CloudCost = { level: string; drivers: CloudCostDriver[] };
 export type CostView = {
+  source: string;
+  byCloud: Partial<Record<CostCloud, CloudCost>>;
   drivers: CostDriver[];
   opportunities: CostOpportunity[];
   pricing: Record<CostCloud, PricingRow[]>;
@@ -67,6 +71,23 @@ export function costView(profile: Record<string, unknown> | null | undefined): C
         .map((r) => ({ name: str(r.name), service: str(r.service), pricing: str(r.pricing) })),
     ]),
   ) as Record<CostCloud, PricingRow[]>;
-  if (!drivers.length && !opportunities.length && !COST_CLOUDS.some((c) => pricing[c].length)) return null;
-  return { drivers, opportunities, pricing };
+  const rawByCloud = obj(cost.by_cloud);
+  const byCloud = Object.fromEntries(
+    COST_CLOUDS.filter((c) => str(obj(rawByCloud[c]).level)).map((c) => {
+      const b = obj(rawByCloud[c]);
+      return [
+        c,
+        {
+          level: str(b.level),
+          drivers: arr(b.drivers)
+            .map(obj)
+            .filter((d) => str(d.driver))
+            .map((d) => ({ driver: str(d.driver), effect: str(d.effect), detail: str(d.detail) })),
+        },
+      ];
+    }),
+  ) as Partial<Record<CostCloud, CloudCost>>;
+  const hasByCloud = Object.keys(byCloud).length > 0;
+  if (!drivers.length && !opportunities.length && !hasByCloud && !COST_CLOUDS.some((c) => pricing[c].length)) return null;
+  return { source: str(cost.source), byCloud, drivers, opportunities, pricing };
 }

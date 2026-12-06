@@ -26,4 +26,23 @@ describe("costView", () => {
     expect(v?.pricing.aws).toEqual([{ name: "api", service: "Fargate", pricing: "On-demand" }]);
     expect(v?.pricing.gcp).toEqual([]);
   });
+
+  it("reads the requirements-only cost section with per-cloud relative levels", () => {
+    const v = costView({
+      cost: {
+        source: "requirements",
+        drivers: [{ driver: "Always-on components", count: 3, source: "proposed architecture", level: "fixed" }],
+        opportunities: [],
+        by_cloud: {
+          aws: { level: "higher", drivers: [{ driver: "Bursty / low-traffic containers", effect: "higher", detail: "no scale to zero" }] },
+          gcp: { level: "lower", drivers: [] },
+        },
+      },
+    });
+    expect(v?.source).toBe("requirements");
+    expect(v?.byCloud.aws?.level).toBe("higher");
+    expect(v?.byCloud.aws?.drivers[0].effect).toBe("higher");
+    expect(v?.byCloud.azure).toBeUndefined();
+    expect(v?.drivers[0].count).toBe(3);
+  });
 });

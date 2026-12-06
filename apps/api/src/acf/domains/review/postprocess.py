@@ -310,6 +310,13 @@ NONPROD_CONFIG = re.compile(
     r"|[._-](?:dev|development|local|docker|test|testing|ci)(?:\.[\w-]+)?\.(?:json|ya?ml|properties|config|env|toml|ini)$"
     r"|(^|/)application-(?!prod\b|production\b|live\b)[\w-]+\.(?:properties|ya?ml)$"
 )
+# Seed/sample/init data and fixtures (db/mysql/user.sql, seed.sql, initdb scripts, fixtures, samples):
+# credentials there are dev placeholders, not production secrets.
+NONPROD_DATA = re.compile(
+    r"(?i)(^|/)(?:db|database|sql|seeds?|fixtures?|samples?|examples?|demo|init|initdb|docker-entrypoint-initdb\.d"
+    r"|testdata|test-data|mock|mocks|dev|local)/(?:[\w.-]+/)*[\w.-]+\.(?:sql|psql|mysql|dump|csv|json|ya?ml)$"
+    r"|(^|/)[\w-]*(?:seed|sample|fixture|init|dummy|demo|example|mock)[\w-]*\.(?:sql|psql|mysql|dump)$"
+)
 SECRET_CLAIM = re.compile(
     r"(?i)hard.?coded.{0,30}(secret|passw|credential|key|token)|plain.?text (secret|passw|credential)"
 )
@@ -328,28 +335,54 @@ def _suppressed(f: RawFinding) -> bool:
 
 
 def calibrate_ai_secrets(findings: list[RawFinding]) -> None:
-    """AI hard-coded-secret claims: at most low when every cited file is non-production config (consistent
-    with flow.hardcoded-secret-dev); speculative wording ("may", "potential") without a verified line is
-    marked needs_verification (info, out of the score)."""
+    """AI hard-coded-secret claims: at most low when every cited file is non-production config or seed/init/
+    sample data (consistent with flow.hardcoded-secret-dev); speculative wording ("may", "potential") or
+    evidence without any snippet or verified line is marked needs_verification (info, out of the score)."""
     for f in findings:
         if f.origin != "ai" or f.rule_id == "ai.feature":
             continue
         if issue_of(f) not in ("hardcoded-secret", "cloud-token") and not SECRET_CLAIM.search(f.title):
             continue
         paths = [str(e["path"]) for e in f.evidence if e.get("path") and e.get("type") != AI_CONTEXT]
-        if paths and all(NONPROD_CONFIG.search(p) for p in paths) and SEV_RANK.get(f.severity, 0) > SEV_RANK["low"]:
+        nonprod = paths and all(NONPROD_CONFIG.search(p) or NONPROD_DATA.search(p) for p in paths)
+        if nonprod and SEV_RANK.get(f.severity, 0) > SEV_RANK["low"]:
             f.severity = "low"
         if needs_verification(f) or any(e.get("verified") for e in f.evidence):
             continue
-        if SPECULATIVE.search(f"{f.title} {f.description}"):
+        empty = not any(str(e.get("snippet") or "").strip() for e in f.evidence if e.get("type") != AI_CONTEXT)
+        if SPECULATIVE.search(f"{f.title} {f.description}") or empty:
             f.evidence.append(
                 {
                     "type": NEEDS_VERIFICATION,
                     "claimed_severity": f.severity,
-                    "reason": "The AI hedged the claim and cited no line that shows a committed secret.",
+                    "reason": "The AI hedged the claim and cited no line that shows a committed secret."
+                    if not empty
+                    else "The AI cited no line content that shows a committed secret.",
                 }
             )
             f.severity = "info"
+
+
+# Operational gaps (health checks, probes, backups, monitoring, restarts) the AI files under security are
+# reliability concerns, not vulnerabilities: architecture area, at most low.
+OPERATIONAL_GAP = re.compile(
+    r"(?i)health.?check|health probe|liveness|readiness|\bprobes?\b|restart polic|backups?\b|monitoring|alerting"
+    r"|observability|\blogging\b|graceful shutdown|resource limits"
+)
+SECURITY_TERMS = re.compile(
+    r"(?i)secret|passw|credential|token|auth|tls|ssl|encrypt|inject|xss|csrf|cve|vulnerab|privilege|root|"
+    r"permission|exposed|public|cors|audit log"
+)
+
+
+def recategorise_ai_operational(findings: list[RawFinding]) -> None:
+    for f in findings:
+        if f.origin != "ai" or f.area != "security" or f.rule_id == "ai.feature":
+            continue
+        if OPERATIONAL_GAP.search(f.title) and not SECURITY_TERMS.search(f.title):
+            f.area, f.rule_id = "architecture", "ai.reliability"
+            if SEV_RANK.get(f.severity, 0) > SEV_RANK["low"]:
+                f.severity = "low"
 
 
 def _collapse_suppressed(findings: list[RawFinding]) -> list[RawFinding]:
@@ -397,6 +430,7 @@ def merge_cross_source(findings: list[RawFinding]) -> list[RawFinding]:
     Annotation-suppressed analyzer duplicates collapse first, and an AI finding of a suppressed issue class
     folds into the suppressed finding (it inherits the suppression) wherever it points."""
     calibrate_ai_secrets(findings)
+    recategorise_ai_operational(findings)
     findings = _collapse_suppressed(findings)
     keep: list[RawFinding] = []
     by_title: dict[tuple[str, str], RawFinding] = {}

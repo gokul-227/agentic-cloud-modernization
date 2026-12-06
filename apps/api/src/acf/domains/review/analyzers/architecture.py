@@ -1417,7 +1417,41 @@ def extract(snap: Snapshot) -> dict[str, Any]:
     for n in g.nodes.values():
         n.pop("_cmd", None)
     # Without any app component the data nodes have nothing to attach to; keep them but note it.
-    return g.out()
+    demo = _hide_demo(g)
+    out = g.out()
+    if demo:
+        out["demo"] = demo
+    return out
+
+
+# Example/demo/sample manifests (podinfo's deploy/*/microservices, examples/, demo/, samples/) describe
+# showcase workloads, not the product: they are kept out of the main graph and counted instead.
+DEMO_PATH = re.compile(r"(?i)(^|/)(?:examples?|demos?|samples?)/|(^|/)deploy/(?:[\w.-]+/)*microservices/")
+
+
+def _hide_demo(g: _Graph) -> dict[str, Any] | None:
+    """Remove nodes whose every evidence path is a demo/example manifest; returns the hidden summary."""
+    hidden: list[dict[str, Any]] = []
+    paths: set[str] = set()
+    for nid, n in list(g.nodes.items()):
+        ps = [str(e["path"]) for e in n.get("evidence") or [] if isinstance(e, dict) and e.get("path")]
+        if not ps or not all(DEMO_PATH.search(p) for p in ps):
+            continue
+        hidden.append({"name": n.get("name"), "kind": n.get("kind"), "path": ps[0], "tag": "demo"})
+        paths.update(ps)
+        del g.nodes[nid]
+    if not hidden:
+        return None
+    gone = set(g.nodes)
+    for k in [k for k in g.edges if k[0] not in gone or k[1] not in gone]:
+        del g.edges[k]
+    n = len(paths)
+    return {
+        "hidden": len(hidden),
+        "manifests": n,
+        "nodes": hidden[:30],
+        "label": f"{n} demo manifest{'s' if n != 1 else ''} hidden",
+    }
 
 
 # --- non-functional gaps --------------------------------------------------------------------

@@ -100,6 +100,16 @@ def score_coverage(analysed: set[str]) -> dict[str, object]:
     return {"analysed": n, "total": len(AREAS), "percent": round(100 * n / len(AREAS))}
 
 
+def decided_cloud(target: str | None, profile: dict) -> str | None:
+    """The target cloud when chosen, else the deterministic recommendation when it is decided (not undecided)."""
+    if target in ai.CLOUDS:
+        return target
+    reco = profile.get("cloud_recommendation")
+    if isinstance(reco, dict) and not reco.get("undecided") and reco.get("recommended") in ai.CLOUDS:
+        return str(reco["recommended"])
+    return None
+
+
 def engineering_suggestions(profile: dict, existing: list[dict[str, object]]) -> list[dict[str, object]]:
     """Deterministic engineering considerations implied by the requirements, as suggestions (not findings)."""
     seen = {str(s.get("title", "")).lower() for s in existing}
@@ -297,6 +307,11 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
             stage,
         )
         profile["cloud_recommendation"] = reco
+        if snap is None and not profile.get("cost"):
+            profile["cost"] = cost.requirements_cost(
+                profile.get("target_architectures"),  # type: ignore[arg-type]
+                reco["relative_cost"],
+            )
     extra: dict[str, object] = {}
     cloud_retry: object = None
     narrative_retry = review_retry = False
@@ -344,7 +359,11 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
     found = dedup(found, {"tf-version-constraints"} if tf.get("version_constraints") else set())
     found, suggestions = postprocess(found, snap)
     suggestions = merge_suggestions(
-        suggestions, engineering_suggestions(profile, suggestions), found, cloud if cloud in ai.CLOUDS else None
+        suggestions,
+        engineering_suggestions(profile, suggestions),
+        found,
+        decided_cloud(cloud, profile),
+        profile.get("datastores") or [],
     )
     if suggestions:
         profile["suggestions"] = suggestions
@@ -664,7 +683,8 @@ async def _apply_ai_review(
             suggestions,
             engineering_suggestions(profile, suggestions),
             merged,
-            rv.target_cloud if rv.target_cloud in ai.CLOUDS else None,
+            decided_cloud(rv.target_cloud, profile),
+            profile.get("datastores") or [],
         )
         if suggestions:
             profile["suggestions"] = suggestions

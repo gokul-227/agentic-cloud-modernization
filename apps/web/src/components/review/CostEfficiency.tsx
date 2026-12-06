@@ -7,16 +7,21 @@ import { COST_CLOUDS, type CostCloud, type CostView } from "@/lib/costView";
 
 const CLOUD_NAME: Record<CostCloud, string> = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
 const IMPACT_TONE = { high: "red", medium: "amber", low: "slate" } as const;
+const LEVEL_TONE: Record<string, "green" | "slate" | "amber"> = { lower: "green", similar: "slate", higher: "amber" };
 
 /** Cost drivers, optimisation opportunities and per-cloud pricing-model guidance. Relative levels only, no prices. */
 export function CostEfficiency({ view }: { view: CostView | null }) {
   const [cloud, setCloud] = useState<CostCloud>("aws");
   if (!view) return null;
   const pricing = view.pricing[cloud];
+  const rel = view.byCloud[cloud];
+  const fromRequirements = view.source === "requirements";
   return (
     <Card title="Cost & efficiency">
       <p className="mb-4 text-xs text-slate-500">
-        Static analysis of infrastructure, manifests and architecture. Shows cost drivers and relative impact; no prices are estimated.
+        {fromRequirements
+          ? "From the proposed architecture for the requirements. Shows cost drivers and relative cost per cloud; no prices are estimated."
+          : "Static analysis of infrastructure, manifests and architecture. Shows cost drivers and relative impact; no prices are estimated."}
       </p>
       {!!view.drivers.length && (
         <section aria-label="Cost drivers" className="mb-5">
@@ -83,6 +88,20 @@ export function CostEfficiency({ view }: { view: CostView | null }) {
             </button>
           ))}
         </div>
+        {rel && (
+          <div aria-label={`Relative cost on ${CLOUD_NAME[cloud]}`} className="mb-3 text-sm">
+            <span className="font-medium">Relative cost:</span> <Badge tone={LEVEL_TONE[rel.level] ?? "slate"}>{rel.level}</Badge>
+            {!!rel.drivers.length && (
+              <ul className="mt-1 list-disc pl-5 text-slate-600 dark:text-slate-400">
+                {rel.drivers.map((d, i) => (
+                  <li key={i}>
+                    <span className="font-medium">{d.driver}</span> ({d.effect}): {d.detail}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
         {!pricing.length ? (
           <p className="text-sm text-slate-500">No mapped services for {CLOUD_NAME[cloud]}.</p>
         ) : (

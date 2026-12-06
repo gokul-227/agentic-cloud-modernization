@@ -51,6 +51,8 @@ export type ArchitectureView = {
   /** AI-suggested strategy per graph component id (from the migration phases). */
   aiStrategies: Record<string, string>;
   narrativeUnavailable: string | null;
+  /** Example/demo manifests kept out of the graph, e.g. "11 demo manifests hidden". */
+  demoHidden?: string | null;
   /** Set when the API capped the graph; total is the number of components it detected. */
   truncated: { shown: number; total: number; label?: string } | null;
 };
@@ -112,8 +114,18 @@ export function architectureView(profile: Record<string, unknown>): Architecture
             label: str((graph.truncation as Record<string, unknown> | undefined)?.label) || undefined,
           }
         : null,
+    demoHidden: demoNotice(graph?.demo),
     narrativeUnavailable: n && !phases.length ? str(n.unavailable) || "no usable migration plan" : null,
   };
+}
+
+/** "N demo manifests hidden" for example/demo/sample manifests kept out of the graph, else null. */
+export function demoNotice(demo: unknown): string | null {
+  if (!demo || typeof demo !== "object") return null;
+  const d = demo as Record<string, unknown>;
+  const n = Number(d.manifests) || 0;
+  if (!n) return null;
+  return str(d.label) || `${n} demo manifest${n === 1 ? "" : "s"} hidden`;
 }
 
 /** Visible notice for a capped graph, e.g. "Large repository: showing 40 of 63 detected components." */
