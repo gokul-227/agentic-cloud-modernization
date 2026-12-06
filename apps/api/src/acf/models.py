@@ -4,6 +4,7 @@ from acf.domains.audit.models import AuditEvent
 from acf.domains.identity.models import ApiKey, User
 from acf.domains.integrations.models import FindingTicket, Integration, SlackLinkNonce, SlackUserLink
 from acf.domains.review.models import Finding, ProductSource, Review
+from acf.domains.review.shares import ReviewShare
 from acf.domains.tenancy.models import (
     IdempotencyRecord,
     Invitation,
@@ -28,6 +29,7 @@ __all__ = [
     "ProductSource",
     "Project",
     "Review",
+    "ReviewShare",
     "Role",
     "RoleAssignment",
     "SlackLinkNonce",
