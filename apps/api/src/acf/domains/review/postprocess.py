@@ -828,6 +828,80 @@ def guard_cloud_options(opts: dict, log: dict | None = None) -> dict:
     return opts
 
 
+# --- 6b. Undecided cloud: AI text must stay cloud-neutral ---
+_CLOUD_WORD = r"(?:AWS|Amazon Web Services|Azure|Microsoft Azure|GCP|Google Cloud(?: Platform)?)"
+# "AWS or GCP", "AWS/GCP", "AWS, Azure and GCP", "AWS and/or Azure" (two or more clouds in a list).
+_CLOUD_LIST = re.compile(rf"\b{_CLOUD_WORD}(?:\s*(?:,|/|\bor\b|\band\b|and/or)\s*{_CLOUD_WORD})+\b")
+_CLOUD_KEY = (("aws", re.compile(r"AWS|Amazon")), ("azure", re.compile(r"Azure")), ("gcp", re.compile(r"GCP|Google")))
+NEUTRAL_CLOUD = "your chosen cloud"
+
+
+def neutralise_cloud_subset(text: object, log: dict | None = None) -> str:
+    """With no cloud decided, a list naming only some of the three clouds ("AWS or GCP", "for AWS/GCP
+    resources") reads as a recommendation: replace it with "your chosen cloud". Lists of all three stay."""
+
+    def repl(m: re.Match[str]) -> str:
+        named = {k for k, rx in _CLOUD_KEY if rx.search(m.group(0))}
+        if len(named) >= 3:
+            return m.group(0)
+        _count(log, "sentences", "cloud_subset_neutralised")
+        return NEUTRAL_CLOUD
+
+    return _CLOUD_LIST.sub(repl, str(text or ""))
+
+
+def neutral_target(options: dict, mapping: list[dict] | None = None) -> dict:
+    """Provider-neutral target architecture for an undecided recommendation: generic service categories,
+    each with the per-cloud service (from the deterministic cloud_map rows when given, else matched by
+    component name across the AI's three options). It never picks a cloud."""
+    comps: list[dict[str, object]] = []
+    for row in mapping or []:
+        if isinstance(row, dict) and row.get("capability") and all(row.get(c) for c in ("aws", "azure", "gcp")):
+            comps.append(
+                {
+                    "name": str(row["capability"]),
+                    "service": str(row["capability"]),
+                    "why": str(row.get("detected_from") or ""),
+                    "per_cloud": {c: str(row[c]) for c in ("aws", "azure", "gcp")},
+                }
+            )
+    if not comps:
+        by_name: dict[str, dict[str, object]] = {}
+        for c in ("aws", "azure", "gcp"):
+            for x in ((options.get(c) or {}).get("components") or []) if isinstance(options, dict) else []:
+                key = re.sub(r"[^a-z0-9]", "", str(x.get("name") or "").lower())
+                if key:
+                    e = by_name.setdefault(key, {"name": x["name"], "service": x["name"], "why": "", "per_cloud": {}})
+                    e["per_cloud"][c] = x.get("service")  # type: ignore[index]
+        comps = [e for e in by_name.values() if len(e["per_cloud"]) == 3][:8]  # type: ignore[arg-type]
+    return {
+        "cloud": "cloud-neutral",
+        "neutral": True,
+        "overview": "The evidence does not favour one cloud, so the target is described as provider-neutral "
+        "service categories; each maps to a managed service on AWS, Azure and Google Cloud.",
+        "components": comps[:12],
+        "migration_steps": [],
+    }
+
+
+def enforce_target_cloud(opts: dict, mapping: list[dict] | None = None, log: dict | None = None) -> dict:
+    """The AI never picks the target cloud: undecided -> a cloud-neutral target; decided -> the target is
+    the option for the recommended cloud (in place)."""
+    if not isinstance(opts, dict) or not isinstance(opts.get("cloud_options"), dict):
+        return opts
+    rec = opts.get("recommended_cloud")
+    if opts.get("undecided") or rec not in opts["cloud_options"]:
+        opts["target_architecture"] = neutral_target(opts["cloud_options"], mapping)
+        opts["recommendation_reason"] = neutralise_cloud_subset(opts.get("recommendation_reason"), log)
+        return opts
+    ta = opts.get("target_architecture")
+    if not isinstance(ta, dict) or ta.get("cloud") != opts["cloud_options"][rec].get("cloud"):
+        o = opts["cloud_options"][rec]
+        keys = ("cloud", "overview", "components", "migration_steps")
+        opts["target_architecture"] = {k: v for k, v in o.items() if k in keys}
+    return opts
+
+
 # --- 7. Requirements grounding: refined requirements must come from a requirements source or the code ---
 _COMPLIANCE = re.compile(
     r"\b(gdpr|pci(?:[- ]?dss)?|hipaa|soc ?[123]|iso ?2700[12]|fedramp|hitrust|irap|ccpa|sox|privacy act|saq)\b", re.I

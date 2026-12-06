@@ -35,6 +35,11 @@ describe("aiSteps", () => {
     expect(aiSteps({ used: true, model: "m" }).map((s) => s.state)).toEqual(["done", "done", "done"]);
   });
 
+  it("shows the model used per stage so fallbacks are visible", () => {
+    const s = aiSteps({ used: true, model: "groq:a", models: { summary: "groq:a", cloud_options: "cloudflare:b", narrative: "groq:a" } });
+    expect(s.map((x) => x.model)).toEqual(["groq:a", "cloudflare:b", "groq:a"]);
+  });
+
   it("reports per-step retries", () => {
     const s = aiSteps({
       used: true,

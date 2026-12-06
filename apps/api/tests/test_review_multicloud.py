@@ -72,8 +72,8 @@ def test_validate_normalises_and_strips_prices():
     assert len(opts["aws"]["components"]) == 1  # component without a service dropped
     assert out["recommended_cloud"] == "gcp"
     assert out["recommendation_reason"] == "Cloud Run fits a single container."
-    # Backward compatibility: target_architecture is the customer's preferred cloud's option.
-    assert out["target_architecture"]["cloud"] == "Azure" and out["target_architecture"]["overview"]
+    # Backward compatibility: target_architecture is the recommended cloud's option (never another pick).
+    assert out["target_architecture"]["cloud"] == "Google Cloud" and out["target_architecture"]["overview"]
 
 
 def test_validate_undecided_uses_recommendation_and_rejects_incomplete():
@@ -180,6 +180,9 @@ async def test_rate_limited_cloud_options_retry_in_background(client, make_user,
     retry = rv["coverage"]["ai"]["cloud_retry"]
     assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
     assert rv["coverage"]["ai"]["partial"] is False
+    assert rv["coverage"]["ai"]["models"] == {"summary": "groq:test", "cloud_options": "groq:test"}
+    assert rv["profile"]["ai"]["target_architecture"]["cloud"] == "cloud-neutral"
+    assert "model" not in rv["profile"]["ai"]
     assert (
         rv["profile"]["ai"]["recommended_cloud"] is None
         and rv["profile"]["ai"]["undecided"]

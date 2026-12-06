@@ -193,7 +193,7 @@ def test_requirements_only_proposed_architecture_per_cloud():
     assert _rows(t, "gcp")["queue"]["service"] == "Pub/Sub"
     assert _rows(t, "azure")["global"]["service"].startswith("Azure Front Door")
     assert aws["payments"]["service"].startswith("Keep Payment provider")
-    assert all(r["strategy"] == "new" and r["current"] is None for r in aws.values())
+    assert all(r["strategy"] == "build" and r["current"] is None for r in aws.values())
     assert "flowchart LR" in t["clouds"]["gcp"]["mermaid"] and t["proposed"]["edges"]
     assert cloud_map.requirements_targets([("x", "  ")]) is None
     reco = cloud_reco.recommend({}, t["proposed"], None, [("reqs.md", REQS)], None)

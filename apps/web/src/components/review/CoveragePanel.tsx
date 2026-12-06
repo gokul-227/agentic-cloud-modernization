@@ -46,6 +46,7 @@ export function CoveragePanel({ coverage }: { coverage: Review["coverage"] }) {
                         {when && <> · next try <span aria-live="off">{when}</span></>}
                       </span>
                     )}
+                    {s.model && s.state === "done" && <span className="text-xs text-slate-500">{s.model}</span>}
                     {s.detail && <span className="text-xs text-slate-500">{s.detail}</span>}
                     {s.retry?.last_error && s.state !== "done" && (
                       <span className="w-full truncate text-xs text-slate-500" title={s.retry.last_error}>Last error: {s.retry.last_error}</span>
