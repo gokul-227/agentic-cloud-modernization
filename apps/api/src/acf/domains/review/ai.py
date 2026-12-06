@@ -14,6 +14,7 @@ from acf.domains.review.analyzers.base import RawFinding, Snapshot
 from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, graph_digest, mapping_digest
 from acf.domains.review.gateway import NoModelAvailable, complete_json
 from acf.domains.review.models import AREAS, SEVERITIES
+from acf.domains.review.postprocess import verify_ai_claims
 
 # Groq's free tier allows roughly 8k tokens per minute for large models, so the review is split in
 # two calls with compact inputs: findings/summary first, then the three-cloud options.
@@ -54,9 +55,10 @@ Return ONLY a JSON object:
  "requirements_refined": [str] (rewritten, testable requirements; max 10),
  "feature_suggestions": [{"title": str, "kind": "new"|"enhance", "why": str, "effort": "S"|"M"|"L"}],
  "findings": [{"area": one of AREAS, "severity": "critical"|"high"|"medium"|"low"|"info", "title": str, "description": str,
-   "recommendation": str, "effort": "S"|"M"|"L", "confidence": number 0-1, "evidence_paths": [str]}]}
+   "recommendation": str, "effort": "S"|"M"|"L", "confidence": number 0-1, "evidence": [{"path": str, "line": int}]}]}
 Rules: only claim what the provided material supports; cite file paths exactly as given; do not repeat
-the analyzer findings listed; the customer currently uses ONLY the clouds in the profile's clouds_detected
+the analyzer findings listed; a finding about a specific code defect (injection, SSRF, XSS, hard-coded secret, ...)
+MUST cite the exact file path and 1-based line that shows it, otherwise it is discarded as unverified; the customer currently uses ONLY the clouds in the profile's clouds_detected
 (none if empty) — never claim they use, deploy to or depend on any other cloud; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices."""
 
 CLOUD_SYSTEM = """You are a principal cloud architect. Propose a target architecture for the product on ALL
@@ -333,6 +335,17 @@ def digest(
     return "\n\n".join(parts)[: BUDGET + 2000]
 
 
+def _cited(f: dict) -> list[tuple[str, int | None]]:
+    """(path, line) citations of an AI finding: ``evidence`` [{path, line}] or legacy ``evidence_paths``."""
+    out: list[tuple[str, int | None]] = []
+    for e in f.get("evidence") or []:
+        if isinstance(e, dict) and isinstance(e.get("path"), str):
+            line = e.get("line")
+            out.append((e["path"], line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else None))
+    out += [(p, None) for p in f.get("evidence_paths") or [] if isinstance(p, str)]
+    return out[:10]
+
+
 async def review(
     settings: Settings,
     snap: Snapshot | None,
@@ -360,10 +373,13 @@ async def review(
         if guard_clouds(f.get("title"), allowed) != str(f.get("title") or ""):
             continue  # the title itself claims a cloud the code shows no evidence of
         f = {**f, "description": guard_clouds(f.get("description"), allowed)}
-        paths = [p for p in f.get("evidence_paths") or [] if isinstance(p, str) and p in known]
-        if snap and f.get("evidence_paths") and not paths and not requirements:
+        cited = _cited(f)
+        located = [(p, ln) for p, ln in cited if p in known]
+        if snap and cited and not located and not requirements:
             continue  # cited files that do not exist: drop as unsupported
-        ev = [{"type": "code", "path": p} for p in paths] or [{"type": "ai_reasoning"}]
+        ev: list[dict[str, object]] = [
+            {"type": "code", "path": p, **({"line": ln} if ln else {})} for p, ln in located
+        ] or [{"type": "ai_reasoning"}]
         out.append(
             RawFinding(
                 f["area"],
@@ -378,6 +394,7 @@ async def review(
                 min(0.8, float(f.get("confidence", 0.6) or 0.6)),
             )
         )
+    verify_ai_claims(out, snap)
     for s in (data.get("feature_suggestions") or [])[:10]:
         if isinstance(s, dict) and s.get("title"):
             out.append(

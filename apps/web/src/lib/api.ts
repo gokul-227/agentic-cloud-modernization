@@ -149,6 +149,8 @@ export type Review = {
   source_ids: string[];
   profile: Record<string, unknown> & {
     ai?: { product_understanding?: string; requirements_refined?: string[]; target_architecture?: TargetArchitecture };
+    /** AI feature ideas: kept apart from findings and not counted in the score. */
+    suggestions?: Suggestion[];
   };
   scores: Partial<Record<Area, number | null>>;
   overall_score: number | null;
@@ -186,7 +188,18 @@ export type Evidence = {
   /** flow.* findings: CWE id and OWASP Top 10 category. */
   cwe?: string;
   owasp?: string;
+  /** ai_context: an AI finding folded into this one as a duplicate. */
+  title?: string;
+  text?: string;
+  verified?: boolean;
+  /** needs_verification: the severity the AI claimed before it was downgraded. */
+  claimed_severity?: string;
+  reason?: string;
+  /** rollup: dependency roll-up counts. */
+  packages?: number;
+  advisories?: number;
 };
+export type Suggestion = { title: string; kind: "new" | "enhance"; why: string; effort: "S" | "M" | "L" | null };
 export type Finding = {
   id: string;
   review_id: string;

@@ -35,6 +35,7 @@ from acf.domains.review.analyzers import (
 from acf.domains.review.analyzers.base import RawFinding, Snapshot, dedup, load_zip
 from acf.domains.review.gateway import NoModelAvailable, providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
+from acf.domains.review.postprocess import DEP_ROLLUP, needs_verification, postprocess
 from acf.domains.workspace.models import Project
 
 log = logging.getLogger(__name__)
@@ -63,7 +64,9 @@ def score(findings: list[RawFinding], analysed: set[str]) -> tuple[dict[str, obj
       1. every finding is one distinct issue (analyzers already group hits per rule, dependencies per
          package) with weight w = WEIGHT[severity], times confidence for AI findings;
       2. dependency findings (dep.*) get w * DEP_FACTOR and their summed penalty is capped at DEP_CAP,
-         since a static review cannot tell whether vulnerable code is reachable;
+         since a static review cannot tell whether vulnerable code is reachable (the dep.rollup parent
+         itself adds nothing: it stands for that one capped contribution); AI claims marked
+         needs_verification count nothing;
       3. the other issues are sorted by weight and the i-th (0-based) contributes w * DECAY**i
          (diminishing returns: the tenth medium issue matters less than the first critical);
       4. score = round(100 * exp(-penalty / SCALE)).
@@ -76,8 +79,8 @@ def score(findings: list[RawFinding], analysed: set[str]) -> tuple[dict[str, obj
             continue
         own, deps = [], 0.0
         for f in findings:
-            if f.area != area:
-                continue
+            if f.area != area or f.rule_id == DEP_ROLLUP or needs_verification(f):
+                continue  # the roll-up's weight is its children's (capped); unverified AI claims count 0
             w = WEIGHT.get(f.severity, 0) * (f.confidence if f.origin == "ai" else 1)
             if f.rule_id.startswith("dep."):
                 deps += w * DEP_FACTOR
@@ -267,6 +270,9 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         coverage["excluded"] = snap.exclusion_stats()
     tf = profile.get("terraform") if isinstance(profile.get("terraform"), dict) else {}
     found = dedup(found, {"tf-version-constraints"} if tf.get("version_constraints") else set())
+    found, suggestions = postprocess(found, snap)
+    if suggestions:
+        profile["suggestions"] = suggestions
 
     scores, overall = score(found, analysed)
     if extra:
@@ -526,7 +532,26 @@ async def _apply_ai_review(
         rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
         if rv is None:
             return None, None, None
-        for f in ai_findings:
+        # Fold the new AI findings into the stored analyzer findings (rule wins), as the first run does.
+        existing = (await s.execute(select(Finding).where(Finding.review_id == review_id))).scalars().all()
+        raws = {
+            id(raw): (row, raw)
+            for row in existing
+            for raw in [
+                RawFinding(
+                    row.area, row.severity, row.title, row.description, row.recommendation, row.rule_id,
+                    [dict(e) for e in row.evidence or []], row.effort, row.origin,
+                    row.confidence if row.confidence is not None else 1.0,
+                )
+            ]
+        }  # fmt: skip
+        merged, suggestions = postprocess([raw for _, raw in raws.values()] + list(ai_findings), None)
+        for row, raw in raws.values():
+            if raw.evidence != list(row.evidence or []) or raw.severity != row.severity:
+                row.evidence, row.severity = raw.evidence, raw.severity
+        for f in merged:
+            if id(f) in raws:
+                continue
             s.add(
                 Finding(
                     organization_id=org_id,
@@ -547,6 +572,8 @@ async def _apply_ai_review(
         rows = (await s.execute(select(Finding).where(Finding.review_id == review_id))).scalars().all()
         coverage = dict(rv.coverage or {})
         profile = dict(rv.profile or {})
+        if suggestions:
+            profile["suggestions"] = suggestions
         has_snapshot = bool(coverage.get("files_analysed"))
         analysed = {a for a in AREAS if a not in (coverage.get("not_analysed") or [])} | ai_areas(has_snapshot)
         all_findings = [
@@ -557,6 +584,7 @@ async def _apply_ai_review(
                 f.description,
                 f.recommendation,
                 f.rule_id,
+                list(f.evidence or []),
                 origin=f.origin,
                 confidence=f.confidence if f.confidence is not None else 1.0,
             )

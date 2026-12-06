@@ -1,0 +1,446 @@
+"""Finding post-processing after all analyzers and the AI pass have run.
+
+1. Cross-source de-duplication: the AI pass often restates an analyzer finding under another title and
+   severity ("Private key committed in source", "Flask debug mode enabled in production"). Each finding is
+   mapped to an issue class (rule id, CWE or title pattern) and a normalised title (stop words removed,
+   stemmed, synonyms mapped). An AI finding that duplicates an analyzer finding is folded into it as
+   ``ai_context`` evidence: the analyzer finding keeps its severity, area and evidence (rule wins), so each
+   issue is reported and scored once. AI findings that duplicate each other collapse the same way.
+2. Evidence verification: an AI finding claiming a specific code defect (injection, SSRF, hard-coded
+   secret, ...) must cite a file and line that exist and whose content plausibly matches the claim;
+   otherwise it is downgraded to info "needs verification" and does not count in the score.
+3. Dependency roll-up: per-package dep.* findings get one parent "Vulnerable dependencies (N packages,
+   M advisories)" finding, which is what counts in the score (one capped contribution).
+4. Suggestions: AI feature suggestions are not findings; they move to ``profile.suggestions``.
+"""
+
+from __future__ import annotations
+
+import re
+
+from acf.domains.review.analyzers.base import _NEG, SEV_RANK, RawFinding, Snapshot
+
+AI_CONTEXT = "ai_context"
+DEP_ROLLUP = "dep.rollup"
+NEEDS_VERIFICATION = "needs_verification"
+MAX_EVIDENCE = 40
+
+_DASH = re.compile(r"[‐-―−]")
+STOPWORDS = {
+    "a", "an", "the", "of", "in", "on", "for", "to", "and", "or", "is", "are", "be", "by", "with", "at", "from",
+    "found", "detected", "via", "its", "it", "this", "that", "used", "using", "across", "multiple", "some",
+    "configuration", "configured", "config", "production", "source", "application", "app", "enabled",
+}  # fmt: skip
+SYNONYMS = {
+    "hardcoded": "hardcode", "embedded": "hardcode",
+    "credential": "secret", "password": "secret",
+    "eol": "endoflife", "outdated": "endoflife", "unsupported": "endoflife",
+    "missing": "no", "lack": "no", "without": "no", "absent": "no", "not": "no",
+    "container": "image", "docker": "image", "dockerfile": "image",
+    "package": "dependency", "library": "dependency", "dependencie": "dependency",
+    "db": "database", "datastore": "database", "postgresql": "database", "postgre": "database",
+    "mongodb": "database", "mysql": "database", "querie": "query", "method": "function",
+    "probe": "healthcheck", "liveness": "healthcheck", "readiness": "healthcheck",
+}  # fmt: skip
+
+
+def _stem(w: str) -> str:
+    for suf in ("ing", "ed", "s"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            return w[: -len(suf)]
+    return w
+
+
+def norm_tokens(title: str) -> list[str]:
+    """Lower-cased, de-hyphenated, stop-word-free, stemmed and synonym-mapped title tokens (in order)."""
+    t = _DASH.sub("-", title.lower()).replace("hard-coded", "hardcoded").replace("end-of-life", "eol")
+    out: list[str] = []
+    for w in re.findall(r"[a-z0-9+]+", t):
+        if w in STOPWORDS:
+            continue
+        s = _stem(w)
+        w = SYNONYMS.get(w) or SYNONYMS.get(s) or s
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def norm_title(title: str) -> str:
+    return " ".join(norm_tokens(title))
+
+
+# Issue classes. Rule ids match exactly, or by prefix when the entry ends in "." or "-".
+ISSUE_RULES: dict[str, tuple[str, ...]] = {
+    "private-key": ("sec.private-key",),
+    "eol-runtime": ("iac.eol-",),
+    "autoescape": ("flow.autoescape-off",),
+    "db-backup": ("arch.no-db-backup",),
+    "code-injection": ("flow.code-injection", "sec.eval"),
+    "iac-missing": ("inv.no-iac",),
+    "debug-mode": ("sec.debug-on",),
+    "unpinned-image": ("iac.docker-latest",),
+    "replicas": ("arch.spof-replicas", "arch.helm-single-replica"),
+    "self-hosted-data": ("arch.self-hosted-data",),
+    "sync-sleep": ("perf.sync-sleep",),
+    "long-function": ("qa.long-function",),
+    "duplication": ("qa.duplication",),
+    "complexity": ("qa.complexity",),
+    "csrf": ("flow.csrf-disabled",),
+    "n-plus-one": ("perf.n-plus-one",),
+    "hardcoded-secret": ("flow.hardcoded-secret", "sec.hardcoded-password", "iac.docker-secret", "arch.env-committed"),
+    "cloud-token": ("sec.aws-access-key", "sec.github-token", "sec.slack-token", "sec.stripe-key"),
+    "ssrf": ("flow.ssrf",),
+    "nosql-injection": ("flow.nosql-injection",),
+    "sql-injection": ("flow.sql-injection", "sec.sql-concat"),
+    "open-redirect": ("flow.open-redirect",),
+    "xss": ("flow.xss", "sec.innerhtml"),
+    "command-injection": ("flow.command-injection", "sec.shell-true"),
+    "path-traversal": ("flow.path-traversal",),
+    "deserialization": ("flow.insecure-deserialization", "sec.pickle"),
+    "jwt": ("flow.jwt-unverified", "sec.jwt-none"),
+    "tls": ("flow.tls-unverified", "sec.tls-verify-off"),
+    "weak-crypto": ("flow.weak-cipher", "flow.weak-password-hash", "sec.weak-hash"),
+    "cors": ("flow.cors-credentials", "sec.cors-any"),
+    "dependencies": ("dep.",),
+    "health-checks": ("iac.k8s-no-probes", "arch.helm-no-probes", "arch.no-healthcheck"),
+    "resource-limits": ("iac.k8s-no-limits", "arch.helm-no-limits"),
+    "observability": ("inv.no-observability",),
+    "ci-missing": ("inv.no-ci",),
+    "tests-missing": ("inv.no-tests",),
+    "lockfile-missing": ("inv.no-lockfile",),
+    "container-root": ("iac.docker-root", "iac.docker-root-mitigated"),
+    "privileged": ("iac.k8s-privileged",),
+}
+ISSUE_CWE = {
+    "CWE-94": "code-injection", "CWE-95": "code-injection", "CWE-918": "ssrf", "CWE-352": "csrf",
+    "CWE-601": "open-redirect", "CWE-79": "xss", "CWE-89": "sql-injection", "CWE-943": "nosql-injection",
+    "CWE-78": "command-injection", "CWE-798": "hardcoded-secret", "CWE-22": "path-traversal",
+    "CWE-502": "deserialization", "CWE-321": "private-key",
+}  # fmt: skip
+_TITLE_PATTERNS: list[tuple[str, str]] = [
+    ("private-key", r"private key"),
+    (
+        "dependencies",
+        r"vulnerab\w*.{0,40}(dependenc|packages?|librar|third.party)"
+        r"|(dependenc|packages?).{0,30}vulnerab",
+    ),
+    (
+        "eol-runtime",
+        r"end.of.life|\beol\b|out.of.date (runtime|node|python)|outdated (runtime|node|python)"
+        r"|unsupported (runtime|node|python)|deprecated (runtime|node\.?js|python)",
+    ),
+    ("autoescape", r"auto.?escap"),
+    ("db-backup", r"backup|point.in.time recovery|\bpitr\b"),
+    ("nosql-injection", r"nosql injection|mongo\w* injection"),
+    ("code-injection", r"code injection|\beval\b|dynamic code|code evaluation"),
+    ("sql-injection", r"\bsql injection"),
+    ("command-injection", r"command injection|shell injection|os command"),
+    ("iac-missing", rf"(?=.*{_NEG}).*(infrastructure[- ]as[- ]code|defined as code|\biac\b)"),
+    ("debug-mode", r"debug (mode|enabled|on\b)|debugging enabled"),
+    ("unpinned-image", r"unpinned (base )?(docker |container )?images?|images?.{0,20}(not pinned|latest tag)"),
+    ("replicas", r"single.replica|one replica|no (pod )?redundancy"),
+    (
+        "self-hosted-data",
+        r"single (\w+ )?(mongo\w*|postgres\w*|mysql|redis|database|db) (instance|container)"
+        r"|self.(managed|hosted) (data|database)",
+    ),
+    ("sync-sleep", r"blocking sleep|sleep calls?|time\.sleep|thread\.sleep"),
+    ("n-plus-one", r"n ?\+ ?1|quer(y|ies) (inside|in) (a )?loop"),
+    ("long-function", r"long (functions?|methods?)"),
+    ("duplication", r"duplicat\w* (code|logic)|code duplication"),
+    ("complexity", r"(high|cyclomatic) complexity|complex functions"),
+    ("csrf", r"\bcsrf\b|cross.site request forgery"),
+    (
+        "hardcoded-secret",
+        r"hard.?coded (secret|password|credential|key|token)|(secret|password|credential)s? "
+        r"(committed|in (source|config|repo))|plain.?text (secret|password|credential)",
+    ),
+    ("ssrf", r"\bssrf\b|server.side request forgery"),
+    ("open-redirect", r"open redirect|unvalidated redirect"),
+    ("xss", r"\bxss\b|cross.site scripting"),
+    ("path-traversal", r"path traversal|directory traversal"),
+    ("deserialization", r"deserializ|deserialis"),
+    ("jwt", r"\bjwt\b.{0,30}(unverified|not verified|none|signature)"),
+    ("tls", r"(tls|ssl|certificate) (verification|validation) (disabled|off)"),
+    ("weak-crypto", r"weak (hash|cipher|crypto|password hash)|\bmd5\b|\bsha-?1\b"),
+    ("cors", r"\bcors\b"),
+    ("health-checks", rf"(?=.*{_NEG}).*(health ?checks?|health probes?|readiness|liveness)"),
+    ("resource-limits", rf"(?=.*{_NEG}).*resource (requests|limits)"),
+    ("observability", rf"(?=.*{_NEG}).*(observability|monitoring|tracing|telemetry)"),
+    ("ci-missing", rf"(?=.*{_NEG}).*(\bCI\b|continuous integration|CI/CD)"),
+    ("tests-missing", rf"(?=.*{_NEG}).*(automated tests|unit tests|test coverage)"),
+    ("lockfile-missing", rf"(?=.*{_NEG}).*lock ?files?"),
+    ("container-root", r"(containers?|images?).*(runs?|running) as root|root user"),
+    ("privileged", r"privileged (container|pod)"),
+]
+ISSUE_TITLES = [(k, re.compile(p, re.I)) for k, p in _TITLE_PATTERNS]
+
+# Issue classes that claim a specific defect at a place in the code: an AI finding of these must cite a line.
+CODE_ISSUES = {
+    "private-key", "code-injection", "nosql-injection", "sql-injection", "command-injection", "autoescape",
+    "csrf", "hardcoded-secret", "cloud-token", "ssrf", "open-redirect", "xss", "path-traversal",
+    "deserialization", "jwt", "tls", "weak-crypto", "debug-mode",
+}  # fmt: skip
+# What the cited line (or its neighbours) must plausibly contain for each code issue class.
+LINE_KEYWORDS: dict[str, re.Pattern[str]] = {
+    k: re.compile(p, re.I)
+    for k, p in {
+        "private-key": r"PRIVATE KEY",
+        "code-injection": r"\beval\b|new Function|\bexec\(|setTimeout\(\s*['\"`]|setInterval\(\s*['\"`]|vm\.run",
+        "nosql-injection": r"\$where|find\w*\(|mapReduce|\$regex|collection|query",
+        "sql-injection": r"select |insert |update |delete |where |query|execute",
+        "command-injection": r"exec|spawn|system\(|popen|subprocess|shell",
+        "autoescape": r"autoescape|escape|\{\{\{|\|safe|dangerouslySetInnerHTML",
+        "csrf": r"csrf|xsrf",
+        "hardcoded-secret": r"secret|passw|pwd|token|api.?key|credential|connectionstring|key\s*[:=]",
+        "cloud-token": r"AKIA|ghp_|xox[bp]-|sk_live|token|key",
+        "ssrf": r"https?://|url|fetch|axios|urlopen|http\.(get|post)|requests\.|needle|got\(",
+        "open-redirect": r"redirect|location",
+        "xss": r"innerHTML|html|render|send\(|write\(|\|safe|document\.",
+        "path-traversal": r"path|file|open\(|readFile|sendFile",
+        "deserialization": r"pickle|yaml\.load|unserialize|deserial|readObject|marshal",
+        "jwt": r"jwt|verify|decode|algorithm",
+        "tls": r"verify|reject|tls|ssl|certificate|InsecureSkipVerify",
+        "weak-crypto": r"md5|sha1|\bdes\b|rc4|ecb|createHash|hashlib",
+        "debug-mode": r"debug",
+    }.items()
+}
+
+
+def issue_of(f: RawFinding) -> str | None:
+    """Issue class of a finding: by rule id (analyzer findings), then CWE in evidence, then title pattern,
+    then (AI findings) a CWE id quoted in the description."""
+    if f.origin != "ai":
+        for issue, ids in ISSUE_RULES.items():
+            if any(f.rule_id == i or (i[-1] in ".-" and f.rule_id.startswith(i)) for i in ids):
+                return issue
+    for e in f.evidence:
+        cwe = e.get("cwe")
+        if isinstance(cwe, str) and cwe in ISSUE_CWE:
+            return ISSUE_CWE[cwe]
+    title = _DASH.sub("-", f.title)
+    for issue, pat in ISSUE_TITLES:
+        if pat.search(title):
+            return issue
+    if f.origin == "ai":
+        m = re.search(r"CWE-\d+", f.description)
+        if m and m.group(0) in ISSUE_CWE:
+            return ISSUE_CWE[m.group(0)]
+    return None
+
+
+def _paths(f: RawFinding) -> set[str]:
+    return {str(e["path"]) for e in f.evidence if e.get("path") and e.get("type") != AI_CONTEXT}
+
+
+def _jaccard(a: list[str], b: list[str]) -> float:
+    sa, sb = set(a), set(b)
+    return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
+
+
+def _ai_context(f: RawFinding) -> dict[str, object]:
+    ctx: dict[str, object] = {
+        "type": AI_CONTEXT,
+        "title": f.title[:300],
+        "text": f.description[:800],
+        "area": f.area,
+        "severity": f.severity,
+        "confidence": f.confidence,
+    }
+    if f.recommendation:
+        ctx["recommendation"] = f.recommendation[:400]
+    locs = [{"path": e["path"], **({"line": e["line"]} if e.get("line") else {})} for e in f.evidence if e.get("path")]
+    if locs:
+        ctx["locations"] = locs[:10]
+    return ctx
+
+
+def _fold(target: RawFinding, dup: RawFinding) -> None:
+    """Fold an AI duplicate into ``target``. An analyzer target keeps its severity, area and evidence."""
+    ctx = _ai_context(dup)
+    if needs_verification(dup):
+        ctx["verified"] = False
+    added = [ctx] + [e for e in dup.evidence if e.get("type") == AI_CONTEXT]
+    room = max(0, MAX_EVIDENCE - len(target.evidence))
+    target.evidence.extend(added[:room])
+    if target.origin == "ai":  # AI/AI duplicates: keep the stronger claim
+        if SEV_RANK.get(dup.severity, 0) > SEV_RANK.get(target.severity, 0):
+            target.severity = dup.severity
+        target.confidence = max(target.confidence, dup.confidence)
+
+
+def _pick(candidates: list[RawFinding], f: RawFinding) -> RawFinding:
+    mine = _paths(f)
+    return max(candidates, key=lambda c: (len(_paths(c) & mine), c.rule_id == DEP_ROLLUP, SEV_RANK.get(c.severity, 0)))
+
+
+def rollup_dependencies(findings: list[RawFinding]) -> list[RawFinding]:
+    """Insert one parent "Vulnerable dependencies (N packages, M advisories)" finding before the per-package
+    dep.* findings, which stay as its children. Idempotent."""
+    deps = [f for f in findings if f.rule_id.startswith("dep.") and f.rule_id != DEP_ROLLUP]
+    if not deps or any(f.rule_id == DEP_ROLLUP for f in findings):
+        return findings
+    advisories = {str(e["id"]) for f in deps for e in f.evidence if e.get("type") == "advisory" and e.get("id")}
+    by_sev = {s: n for s in SEV_RANK if (n := sum(1 for f in deps if f.severity == s))}
+    worst = max(deps, key=lambda f: SEV_RANK.get(f.severity, 0)).severity
+    n, m = len(deps), len(advisories) or len(deps)
+    parent = RawFinding(
+        "security",
+        worst,
+        f"Vulnerable dependencies ({n} package{'s' if n != 1 else ''}, {m} advisor{'ies' if m != 1 else 'y'})",
+        f"{n} pinned third-party package{'s have' if n != 1 else ' has'} known vulnerabilities "
+        f"({', '.join(f'{c} {s}' for s, c in by_sev.items())}). Whether the vulnerable code is reachable is not "
+        "analysed, so together they count as one capped contribution to the score.",
+        "Upgrade the listed packages to fixed versions (critical and high first), then add automated dependency "
+        "updates and an advisory check in CI.",
+        DEP_ROLLUP,
+        [{"type": "rollup", "children_rule": "dep.", "packages": n, "advisories": m, "by_severity": by_sev}],
+        "M",
+    )
+    i = findings.index(deps[0])
+    return [*findings[:i], parent, *findings[i:]]
+
+
+def merge_cross_source(findings: list[RawFinding]) -> list[RawFinding]:
+    """Fold duplicates into one finding each (order otherwise preserved).
+
+    Analyzer findings with the same normalised title in the same area merge (same rule fired twice). An AI
+    finding folds into an analyzer finding when the normalised titles are equal, when both belong to the
+    same issue class (the analyzer finding with most overlapping evidence paths wins, so cross-area
+    duplicates collapse into the analyzer's area; dependency claims fold into the dependency roll-up), or
+    when the titles are near-identical (token Jaccard >= 0.6) in the same area or at an overlapping path.
+    Remaining AI findings with the same normalised title or issue class fold into the first of them."""
+    keep: list[RawFinding] = []
+    by_title: dict[tuple[str, str], RawFinding] = {}
+    by_issue: dict[str, list[RawFinding]] = {}
+    for f in findings:
+        if f.origin == "ai":
+            continue
+        key = (norm_title(f.title), f.area)
+        if key in by_title and f.rule_id != DEP_ROLLUP:
+            dup = by_title[key]
+            seen = {(e.get("type"), e.get("path"), e.get("line"), e.get("id")) for e in dup.evidence}
+            for e in f.evidence:
+                k = (e.get("type"), e.get("path"), e.get("line"), e.get("id"))
+                if k not in seen and len(dup.evidence) < MAX_EVIDENCE:
+                    seen.add(k)
+                    dup.evidence.append(e)
+            if SEV_RANK.get(f.severity, 0) > SEV_RANK.get(dup.severity, 0):
+                dup.severity = f.severity
+            continue
+        by_title.setdefault(key, f)
+        issue = issue_of(f)
+        if issue:
+            by_issue.setdefault(issue, []).append(f)
+        keep.append(f)
+    rollups = [f for f in keep if f.rule_id == DEP_ROLLUP]
+    if rollups:
+        by_issue["dependencies"] = rollups
+    rules = list(keep)
+    titles = {t: f for (t, _), f in by_title.items()}
+    ai_title: dict[str, RawFinding] = {}
+    ai_issue: dict[str, RawFinding] = {}
+    for f in findings:
+        if f.origin != "ai":
+            continue
+        if f.rule_id == "ai.feature":
+            keep.append(f)
+            continue
+        key, issue, toks = norm_title(f.title), issue_of(f), norm_tokens(f.title)
+        target = titles.get(key)  # exact-title duplicates always merge
+        # An unverified code-defect claim elsewhere than any analyzer finding of its class is not a duplicate:
+        # it stays separate as "needs verification" rather than lending its text to a different location.
+        loose = not (issue in CODE_ISSUES and needs_verification(f))
+        if target is None and issue and by_issue.get(issue):
+            best = _pick(by_issue[issue], f)
+            target = best if loose or _paths(best) & _paths(f) else None
+        if target is None and loose:
+            near = [
+                r
+                for r in rules
+                if _jaccard(toks, norm_tokens(r.title)) >= 0.6 and (r.area == f.area or _paths(r) & _paths(f))
+            ]
+            target = _pick(near, f) if near else None
+        if target is None:
+            target = ai_title.get(key) or (ai_issue.get(issue) if issue else None)
+        if target is not None:
+            _fold(target, f)
+            continue
+        ai_title[key] = f
+        if issue:
+            ai_issue[issue] = f
+        keep.append(f)
+    kept = {id(f) for f in keep}
+    return [f for f in findings if id(f) in kept]
+
+
+def _line_window(snap: Snapshot | None, path: str, line: object) -> str | None:
+    if snap is None or not isinstance(line, int) or line < 1:
+        return None
+    text = snap.get(path)
+    if text is None:
+        return None
+    lines = text.splitlines()
+    if line > len(lines):
+        return None
+    return "\n".join(lines[max(0, line - 3) : line + 2])
+
+
+def needs_verification(f: RawFinding) -> bool:
+    return any(e.get("type") == NEEDS_VERIFICATION for e in f.evidence)
+
+
+def verify_ai_claims(findings: list[RawFinding], snap: Snapshot | None) -> list[RawFinding]:
+    """AI findings that claim a specific code defect must cite file:line that exists and whose content (or
+    the two lines around it) matches the claim's keywords. Others are downgraded to info and marked
+    ``needs_verification`` (excluded from the score). Verified lines get ``verified`` and their snippet."""
+    for f in findings:
+        if f.origin != "ai" or f.rule_id == "ai.feature" or needs_verification(f):
+            continue
+        if any(e.get("verified") for e in f.evidence):
+            continue  # already checked against the snapshot (ai.review does this while it has one)
+        issue = issue_of(f)
+        if issue not in CODE_ISSUES:
+            continue
+        pat = LINE_KEYWORDS[issue]
+        verified = False
+        for e in f.evidence:
+            window = _line_window(snap, str(e.get("path") or ""), e.get("line"))
+            if window is not None and pat.search(window):
+                verified = True
+                e["verified"] = True
+                e.setdefault("snippet", window.splitlines()[min(2, int(e["line"]) - 1)].strip()[:200])  # type: ignore[call-overload]
+        if verified:
+            continue
+        f.evidence.append(
+            {
+                "type": NEEDS_VERIFICATION,
+                "claimed_severity": f.severity,
+                "reason": "The AI did not cite a file and line that shows this issue.",
+            }
+        )
+        f.severity = "info"
+    return findings
+
+
+def split_suggestions(findings: list[RawFinding]) -> tuple[list[RawFinding], list[dict[str, object]]]:
+    """AI feature suggestions (and info-level AI findings in the features area) are not findings."""
+    out: list[RawFinding] = []
+    suggestions: list[dict[str, object]] = []
+    for f in findings:
+        if f.origin == "ai" and (f.rule_id == "ai.feature" or (f.area == "features" and f.severity == "info")):
+            title = f.title
+            kind = "new" if title.startswith("New feature: ") else "enhance"
+            for prefix in ("New feature: ", "Enhance: "):
+                title = title.removeprefix(prefix)
+            suggestions.append({"title": title, "kind": kind, "why": f.description, "effort": f.effort, "origin": "ai"})
+        else:
+            out.append(f)
+    return out, suggestions
+
+
+def postprocess(findings: list[RawFinding], snap: Snapshot | None) -> tuple[list[RawFinding], list[dict[str, object]]]:
+    """Verify AI code claims, roll up dependencies, fold cross-source duplicates, split out suggestions.
+    Run after ``base.dedup``. Returns (findings, suggestions)."""
+    findings = verify_ai_claims(findings, snap)
+    return split_suggestions(merge_cross_source(rollup_dependencies(findings)))
