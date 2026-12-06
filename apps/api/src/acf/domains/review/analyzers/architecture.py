@@ -26,7 +26,7 @@ from typing import Any
 import yaml
 
 from acf.domains.review.analyzers import arch_iac
-from acf.domains.review.analyzers.base import RawFinding, Snapshot
+from acf.domains.review.analyzers.base import RawFinding, Snapshot, env_file_has_secrets
 
 MAX_NODES = 40  # shown in the report; extraction keeps more and prunes by connectivity in ``_Graph.out``
 MAX_EDGES = 80
@@ -49,6 +49,7 @@ IMAGE_TECH: list[tuple[str, str, str]] = [
     (r"postgis|postgres|timescale", "database", "PostgreSQL"),
     (r"mysql|mariadb", "database", "MySQL"),
     (r"mongo", "database", "MongoDB"),
+    (r"mssql|sqlserver|sql-server|azure-sql-edge", "database", "SQL Server"),
     (r"redis|valkey|keydb", "cache", "Redis"),
     (r"memcached", "cache", "Memcached"),
     (r"rabbitmq", "queue", "RabbitMQ"),
@@ -66,6 +67,13 @@ DEP_TECH: list[tuple[str, str, str, str]] = [
     (r"psycopg|asyncpg|[\"']pg[\"']|\bpg\s*[=<>~]|postgres|prisma", "database", "PostgreSQL", "PostgreSQL"),
     (r"mysql", "database", "MySQL", "MySQL"),
     (r"mongo", "database", "MongoDB", "MongoDB"),
+    (
+        r"entityframeworkcore\.sqlserver|data\.sqlclient|mssql|tedious",
+        "database",
+        "SQL Server",
+        "SQL Server",
+    ),
+    (r"com\.h2database|<artifactid>h2</artifactid>", "database", "H2", "H2 (embedded)"),
     (r"redis|ioredis", "cache", "Redis", "Redis"),
     (r"dynamodb", "database", "DynamoDB", "DynamoDB"),
     (r"sqlite", "database", "SQLite", "SQLite"),
@@ -507,6 +515,8 @@ def _compose(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]], en
                 nid = g.node(str(name), kind, image or "Application container", f.path, origin="compose", root=root)
                 if nid and image and g.nodes[nid].get("image") is None:
                     g.nodes[nid]["image"] = image[:120]
+                if nid and svc.get("command"):
+                    g.nodes[nid].setdefault("_cmd", cmd)
             if not nid:
                 continue
             ids[str(name)] = nid
@@ -548,6 +558,8 @@ def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]],
     ingresses: list[tuple[str, list[str]]] = []
     k8s_services: list[tuple[str, dict[str, Any]]] = []
     pod_labels: list[tuple[str, dict[str, Any]]] = []
+    config_hosts: dict[str, set[str]] = {}  # Secret / ConfigMap name -> hosts its values point at
+    config_refs: list[tuple[str, str, str]] = []  # (workload node id, Secret / ConfigMap name, path)
     for f in snap.text_files():
         if not f.path.endswith((".yml", ".yaml")) or "kind:" not in (f.text or ""):
             continue
@@ -565,6 +577,15 @@ def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]],
             if kind == "Service":
                 sel = spec.get("selector") if isinstance(spec.get("selector"), dict) else {}
                 k8s_services.append((name, sel))
+                continue
+            if kind in ("Secret", "ConfigMap"):
+                # only host-like values are kept, to resolve references to other components
+                for key in ("stringData", "data"):
+                    for k, v in (doc.get(key) or {}).items() if isinstance(doc.get(key), dict) else []:
+                        if isinstance(v, str) and re.search(r"host|url|uri|addr", str(k), re.I):
+                            parsed = _host_of(v)
+                            if parsed and "." not in parsed[0]:
+                                config_hosts.setdefault(_slug(name), set()).add(_slug(parsed[0]))
                 continue
             if kind == "Ingress":
                 backends = re.findall(
@@ -630,11 +651,23 @@ def _kubernetes(g: _Graph, snap: Snapshot, env_refs: list[tuple[str, str, str]],
                         env_vals.append((nid, env, val, f.path))
             if kind == "StatefulSet" or "persistentVolumeClaim" in str(pspec.get("volumes") or ""):
                 n["stateful"] = True
+            refs = re.findall(
+                r"'(?:secretKeyRef|configMapKeyRef|secretRef|configMapRef|configMap|secret)':\s*\{[^{}]*?'(?:name|secretName)':\s*'([^']+)'",
+                str([pspec.get("volumes"), [(c.get("env"), c.get("envFrom")) for c in containers]]),
+            )
+            config_refs += [(nid, r, f.path) for r in dict.fromkeys(refs)]
     for svc_name, sel in k8s_services:
         for nid, labels in pod_labels:
             if sel and all(labels.get(k) == v for k, v in sel.items()):
                 g.k8s_services.setdefault(_slug(svc_name), nid)
                 break
+    # A workload mounting / reading a Secret or ConfigMap that names another component (service binding,
+    # DB host) depends on that component.
+    for src, ref, path in config_refs:
+        for host in {_slug(ref), *config_hosts.get(_slug(ref), set())}:
+            dst = g.k8s_services.get(host) or (host if host in g.nodes else None)
+            if dst and dst != src and src in g.nodes and g.nodes[dst]["kind"] in DATA_KINDS:
+                g.edge(src, dst, "uses", "declared", path)
     for nid in hpa:
         if nid in g.nodes:
             g.nodes[nid]["autoscaled"] = True
@@ -719,7 +752,8 @@ def _cfn_resources(g: _Graph, resources: Any, path: str) -> None:
             g.data("database", "Relational database (RDS)", "Relational database", path)
 
 
-def _procfile(g: _Graph, snap: Snapshot) -> None:
+def _procfile(g: _Graph, snap: Snapshot) -> dict[str, str]:
+    procs: dict[str, str] = {}
     for f in snap.by_name("Procfile"):
         for m in re.finditer(r"(?m)^([\w-]+):\s*(.+)$", f.text or ""):
             ptype, cmd = m.group(1), m.group(2).lower()
@@ -730,7 +764,10 @@ def _procfile(g: _Graph, snap: Snapshot) -> None:
                 if ptype == "web"
                 else ("cron" if re.search(r"clock|beat|schedul|cron", f"{ptype} {cmd}") else "worker")
             )
-            g.node(ptype, kind, "Procfile process", f.path, origin="procfile", root=_dirname(f.path))
+            nid = g.node(ptype, kind, "Procfile process", f.path, origin="procfile", root=_dirname(f.path))
+            if nid:
+                procs[nid] = cmd
+    return procs
 
 
 # Docker base image -> language / runtime. First matching FROM wins (build stages usually name the toolchain).
@@ -993,6 +1030,7 @@ def _is_manifest(path: str) -> bool:
         base in MANIFESTS
         or base.endswith(".csproj")
         or re.fullmatch(r"requirements[\w.-]*\.(txt|in)", base) is not None
+        or (posixpath.basename(posixpath.dirname(path)).lower() == "requirements" and base.endswith((".txt", ".in")))
     )
 
 
@@ -1169,6 +1207,142 @@ def _frontend_edges(g: _Graph) -> None:
             g.edge(fr["id"], b["id"], "calls", "inferred", fr["evidence"][0]["path"])
 
 
+def _command_tokens(text: str) -> set[str]:
+    """Executable names in a command line / Dockerfile CMD (uwsgi, gunicorn, puma, node, ...)."""
+    skip = {"bundle", "exec", "python", "python3", "-m", "sh", "-c", "bash", "npm", "run", "yarn", "env"}
+    words = re.findall(r"[a-z][\w.-]*", text.lower())
+    return {w for w in words if w not in skip and len(w) > 2}
+
+
+def _dockerfile_cmd(snap: Snapshot, root: str) -> str:
+    path = "Dockerfile" if root in (".", "") else f"{root}/Dockerfile"
+    text = snap.get(path) or ""
+    return " ".join(m.group(1) for m in re.finditer(r"(?mi)^\s*(?:CMD|ENTRYPOINT)\s+(.+)$", text))
+
+
+def _merge_procfile(g: _Graph, snap: Snapshot, procs: dict[str, str]) -> None:
+    """A Procfile process and a Compose / Dockerfile component built from the same directory that run the
+    same command (or are the only web process there) are one component."""
+    for pid, cmd in procs.items():
+        p = g.nodes.get(pid)
+        if p is None or p.get("origin") != "procfile":
+            continue
+        cands = [
+            n
+            for n in g.apps()
+            if n["id"] != pid
+            and n.get("origin") != "procfile"
+            and n.get("root") == p.get("root")
+            and n["kind"] == p["kind"]
+        ]
+        if not cands:
+            continue
+        ptok = _command_tokens(cmd)
+        same = [n for n in cands if ptok & _command_tokens(str(n.get("_cmd") or _dockerfile_cmd(snap, str(n["root"]))))]
+        target = same[0] if same else (cands[0] if len(cands) == 1 and p["kind"] == "service" else None)
+        if target is None:
+            continue
+        for (s, t), e in list(g.edges.items()):
+            if pid in (s, t):
+                ns, nt = (target["id"] if s == pid else s), (target["id"] if t == pid else t)
+                g.edge(ns, nt, e["kind"], e["basis"], e["evidence"][0]["path"])
+        for ev in p["evidence"]:
+            g._ev(target, ev["path"])
+        target.setdefault("merged_from", []).append(f"procfile:{p['name']}")
+        g.remove(pid)
+
+
+SPRING_PROFILE = re.compile(r"(^|/)application-([\w-]+)\.(properties|ya?ml)$")
+PROFILE_TECH: list[tuple[str, str]] = [
+    (r"postgres|jdbc:postgresql", "PostgreSQL"),
+    (r"mysql|mariadb", "MySQL"),
+    (r"sqlserver|mssql", "SQL Server"),
+    (r"oracle", "Oracle"),
+    (r"\bh2\b|jdbc:h2", "H2"),
+]
+
+
+def _spring_profiles(g: _Graph, snap: Snapshot, env_vals: list[EnvVal]) -> None:
+    """Spring ``application-<profile>`` files that each select a different database are alternatives: the
+    database nodes are marked as such, and an app with an active profile keeps only that profile's edge."""
+    profiles: dict[str, str] = {}
+    for f in snap.text_files():
+        m = SPRING_PROFILE.search(f.path)
+        if not m or "/test/" in f"/{f.path}":
+            continue
+        url = re.search(r"(?m)^\s*(?:spring\.datasource\.url|url)\s*[=:]\s*(.+)$", f.text or "")
+        hay = f"{m.group(2)} {url.group(1) if url else ''}".lower()
+        tech = next((t for pat, t in PROFILE_TECH if re.search(pat, hay)), None)
+        if tech:
+            profiles.setdefault(m.group(2).lower(), tech)
+    if len(set(profiles.values())) < 2:
+        return
+    active = {
+        src: {p.strip().lower() for p in val.split(",")}
+        for src, env, val, _ in env_vals
+        if env.upper() == "SPRING_PROFILES_ACTIVE"
+    }
+    tech_profile = {t: p for p, t in profiles.items()}
+    data = [n for n in g.nodes.values() if n["kind"] == "database" and n["tech"] in tech_profile]
+    for n in data:
+        n["profile"] = tech_profile[n["tech"]]
+        n["alternatives"] = sorted(x["id"] for x in data if x["tech"] != n["tech"])
+    for (s, t), e in list(g.edges.items()):
+        n = g.nodes[t]
+        if n.get("profile") is None or n not in data:
+            continue
+        chosen = {profiles[p] for p in active.get(s, set()) if p in profiles}
+        if chosen and n["tech"] not in chosen:
+            del g.edges[(s, t)]
+        else:
+            e["profile"] = n["profile"]
+            e["alternative"] = not chosen
+
+
+EMBEDDED_DB = ("H2", "SQLite")
+EDGE_PROTOCOL: list[tuple[str, str]] = [
+    (r"redis|memcached|bullmq", "redis"),
+    (r"rabbitmq|amqp", "amqp"),
+    (r"kafka", "kafka"),
+    (r"mongo", "mongodb"),
+    (r"elasticsearch|opensearch|search", "http"),
+    (r"postgres|mysql|mariadb|sql server|sql|h2|oracle|rds|aurora|database", "sql"),
+]
+
+
+def _finalize_data(g: _Graph) -> None:
+    for n in g.nodes.values():
+        if n.get("category") == "db" and n["kind"] not in DATA_KINDS:
+            n["kind"] = "database"
+            if n.get("image"):
+                cls = _classify_image(str(n["image"]))
+                n["tech"] = cls[1] if cls else n["tech"]
+        if n["kind"] == "database":
+            if n["tech"] == "H2":
+                n["embedded"] = True
+            else:
+                n["stateful"] = True
+        elif n["kind"] in DATA_KINDS and n.get("persistent_volume"):
+            n["stateful"] = True
+    # an app wired explicitly (env / binding / depends_on) to one database of a tech does not also use
+    # another node of the same tech only because a driver is in its manifest
+    declared = {(s, g.nodes[t]["tech"]) for (s, t), e in g.edges.items() if e["basis"] == "declared"}
+    for (s, t), e in list(g.edges.items()):
+        if e["basis"] == "inferred" and g.nodes[t]["kind"] in DATA_KINDS and (s, g.nodes[t]["tech"]) in declared:
+            del g.edges[(s, t)]
+    for e in g.edges.values():
+        if e.get("protocol"):
+            continue
+        t = g.nodes[e["target"]]
+        if t["kind"] in DATA_KINDS:
+            hay = f"{t['tech']} {t['kind']}".lower()
+            proto = next((p for pat, p in EDGE_PROTOCOL if re.search(pat, hay)), None)
+            if proto and t["kind"] != "storage":
+                e["protocol"] = proto
+        elif e["kind"] in ("calls", "routes") and t["kind"] in ("service", "frontend", "external", "ai"):
+            e["protocol"] = "http"
+
+
 def extract(snap: Snapshot) -> dict[str, Any]:
     g = _Graph()
     env_refs: list[tuple[str, str, str]] = []
@@ -1180,10 +1354,11 @@ def extract(snap: Snapshot) -> dict[str, Any]:
     arch_helm.extract_into(g, snap, env_refs, env_vals)
     _serverless(g, snap)
     arch_iac.merge(g, snap)  # Terraform / CloudFormation / Bicep / ARM / Pulumi resources
-    _procfile(g, snap)
+    procs = _procfile(g, snap)
     _workspaces(g, snap)
     _link_roots(g, snap)
     _dockerfiles(g, snap)
+    _merge_procfile(g, snap, procs)
     _root_app(g, snap)
     _dependencies(g, snap)
     _env_files(g, snap, env_refs)
@@ -1194,6 +1369,10 @@ def extract(snap: Snapshot) -> dict[str, Any]:
     from acf.domains.review.analyzers import arch_code  # local import: arch_code imports this module
 
     arch_code.enrich(g, snap)
+    _spring_profiles(g, snap, env_vals)
+    _finalize_data(g)
+    for n in g.nodes.values():
+        n.pop("_cmd", None)
     # Without any app component the data nodes have nothing to attach to; keep them but note it.
     return g.out()
 
@@ -1302,24 +1481,40 @@ def gaps(graph: dict[str, Any], snap: Snapshot) -> list[RawFinding]:
             )
         )
     env_files = [p for p in snap.files if ENV_EXAMPLES.search(p) and not ENV_SAFE.search(p)]
-    if env_files:
+    secret_env = [p for p in env_files if env_file_has_secrets(snap.get(p) or "")]
+    if secret_env:
         out.append(
             RawFinding(
                 "security",
                 "high",
-                "Environment files committed to the repository",
+                "Environment files with secrets committed to the repository",
+                "Environment files that assign secret-looking values are committed: "
+                + ", ".join(secret_env[:6])
+                + ". Those credentials now live in version history. (Values were not copied into this report.)",
+                "Remove them from the repository and history, rotate the credentials they held, commit only a "
+                ".env.example with names, and load values from a secret manager.",
+                "arch.env-committed",
+                [{"type": "code", "path": p} for p in secret_env[:10]],
+                "S",
+            )
+        )
+    elif env_files:
+        out.append(
+            RawFinding(
+                "security",
+                "low",
+                "Environment file committed (no secrets detected)",
                 "Environment files are committed: "
                 + ", ".join(env_files[:6])
-                + ". They usually hold credentials, which "
-                "then live in version history. (Contents were not copied into this report.)",
-                "Remove them from the repository and history, rotate any credentials they held, commit only a "
-                ".env.example with names, and load values from a secret manager.",
+                + ". No secret-looking values were found, but real credentials added later would land in "
+                "version history.",
+                "Commit a .env.example instead and add .env to .gitignore.",
                 "arch.env-committed",
                 [{"type": "code", "path": p} for p in env_files[:10]],
                 "S",
             )
         )
-    dbs = [n for n in nodes if n["kind"] == "database" and n["tech"] != "SQLite"]
+    dbs = [n for n in nodes if n["kind"] == "database" and n["tech"] != "SQLite" and not n.get("embedded")]
     if dbs and not any(
         BACKUP_SIGNAL.search(f.text or "")
         for f in snap.text_files()

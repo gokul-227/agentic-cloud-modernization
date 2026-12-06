@@ -67,7 +67,11 @@ FRAMEWORK_PACKAGES: list[tuple[str, str, str]] = [
     ("Quarkus", "maven", r"^io\.quarkus[\w.]*:"),
     ("Micronaut", "maven", r"^io\.micronaut[\w.]*:"),
     ("ASP.NET Core", "nuget", r"^microsoft\.aspnetcore\.app$|^sdk:microsoft\.net\.sdk\.web$"),
-    ("Blazor", "nuget", r"^microsoft\.aspnetcore\.components\.webassembly$|^sdk:microsoft\.net\.sdk\.blazorwebassembly$"),
+    (
+        "Blazor",
+        "nuget",
+        r"^microsoft\.aspnetcore\.components\.webassembly$|^sdk:microsoft\.net\.sdk\.blazorwebassembly$",
+    ),
     ("Entity Framework Core", "nuget", r"^microsoft\.entityframeworkcore(\.\w+)?$"),
     ("Gin", "go", r"^github\.com/gin-gonic/gin$"),
     ("chi", "go", r"^github\.com/go-chi/chi(/v\d+)?$"),

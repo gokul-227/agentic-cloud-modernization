@@ -28,6 +28,9 @@ log = logging.getLogger(__name__)
 OSV = "https://api.osv.dev/v1"
 SEV_ORDER = ["critical", "high", "medium", "low"]
 MAX_QUERIES = 3000
+LOCK_FILE = re.compile(
+    r"(\.lock|lock\.json|shrinkwrap\.json|\.lockfile|go\.(mod|sum)|gems\.locked|packages\.config)$", re.I
+)
 BATCH = 500
 # Ecosystem names as OSV.dev expects them.
 PYPI, NPM, MAVEN, NUGET, GO = "PyPI", "npm", "Maven", "NuGet", "Go"
@@ -456,7 +459,7 @@ def coverage_gaps(snap: Snapshot, decl: list[Declared] | None = None) -> list[di
     decl = declared(snap) if decl is None else decl
     covered = {(d.eco, posixpath.dirname(d.path)) for d in decl if d.exact}
     # a lock file (or another manifest) next to it resolves everything the manifest declares
-    locked = {(d.eco, posixpath.dirname(d.path), d.path) for d in decl if d.exact}
+    locked = {(d.eco, posixpath.dirname(d.path), d.path) for d in decl if d.exact and LOCK_FILE.search(d.path)}
     by_path: dict[str, list[Declared]] = {}
     for d in decl:
         if not d.name.startswith("sdk:"):
