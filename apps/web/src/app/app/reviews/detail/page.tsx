@@ -266,6 +266,11 @@ function Report() {
               <p className="mt-2 text-xs text-slate-500">
                 Average of the areas analysed. Each area starts at 100 and loses points per finding by severity.
               </p>
+              {r.coverage.score_coverage && (
+                <p className="mt-1 text-xs text-slate-500">
+                  Covers {r.coverage.score_coverage.analysed} of {r.coverage.score_coverage.total} areas ({r.coverage.score_coverage.percent}%); areas not analysed are excluded, not counted as 100.
+                </p>
+              )}
               <div className="mt-3 flex flex-wrap gap-1">
                 {countsSummary(r.finding_counts).severities.map(({ severity, count }) => (
                   <Badge key={severity} tone={SEV_TONE[severity]}>{count} {severity}</Badge>
