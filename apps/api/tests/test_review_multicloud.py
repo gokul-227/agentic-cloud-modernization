@@ -46,7 +46,8 @@ def test_mapping_from_detected_stack():
     assert by["PostgreSQL"]["gcp"].startswith("Cloud SQL for PostgreSQL")
     assert by["Redis"]["basis"] == "detected" and by["queue"]["basis"] == "detected"
     assert by["containers"]["gcp"] == "Cloud Run" and by["containers"]["basis"] == "detected"
-    assert by["cdn"]["basis"] == "detected" and by["ci"]["basis"] == "detected"
+    assert by["ssr"]["basis"] == "detected" and by["ci"]["basis"] == "detected"
+    assert "cdn" not in by  # Next.js without output: export is server-rendered, never pure static
     assert "kubernetes" not in by and "MongoDB" not in by
     assert {"object_storage", "secrets", "observability"} <= set(by)
     assert all(r["aws"] and r["azure"] and r["gcp"] for r in rows)

@@ -16,7 +16,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from acf.domains.review.cloud_map import CLOUD_LABEL
+from acf.domains.review.cloud_map import CLOUD_LABEL, target_clouds
 from acf.domains.review.models import AREAS, SEVERITIES
 
 AREA_LABEL = {
@@ -84,13 +84,12 @@ def build(review: Any, project: Any, findings: list[Any]) -> dict[str, Any]:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
     per_cloud = {
         c: {
-            "cloud": _d(targets.get(c)).get("cloud", CLOUD_LABEL[c]),
-            "platform": _d(targets.get(c)).get("platform"),
-            "rows": _l(_d(targets.get(c)).get("rows")),
-            "mermaid": _d(targets.get(c)).get("mermaid"),
+            "cloud": t.get("cloud", CLOUD_LABEL[c]),
+            "platform": t.get("platform"),
+            "rows": _l(t.get("rows")),
+            "mermaid": t.get("mermaid"),
         }
-        for c in CLOUD_LABEL
-        if isinstance(targets.get(c), dict)
+        for c, t in target_clouds(targets).items()  # new {clouds: ...} shape and older reviews
     }
     narrative = _d(profile.get("architecture_narrative"))
     ai_cov = _d(coverage.get("ai"))
@@ -124,8 +123,11 @@ def build(review: Any, project: Any, findings: list[Any]) -> dict[str, Any]:
         "cloud_options": {
             "origin": "ai",
             "options": _d(ai.get("cloud_options")),
-            "recommended_cloud": ai.get("recommended_cloud"),
-            "recommendation_reason": ai.get("recommendation_reason"),
+            "recommended_cloud": ai.get("recommended_cloud")
+            or _d(profile.get("cloud_recommendation")).get("recommended"),
+            "recommendation_reason": ai.get("recommendation_reason")
+            or _d(profile.get("cloud_recommendation")).get("reason"),
+            "deterministic": _d(profile.get("cloud_recommendation")) or None,
         },
         "target_architectures": {"origin": "deterministic", "clouds": per_cloud},
         "migration_plan": {
