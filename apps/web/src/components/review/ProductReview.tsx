@@ -19,6 +19,7 @@ export function ProductReview({ projectId }: { projectId: string }) {
   const sources = useQuery({
     queryKey: ["sources", projectId],
     queryFn: () => api<Source[]>(`/api/v1/projects/${projectId}/sources`),
+    refetchInterval: (q) => (q.state.data?.some((s) => s.status === "pending") ? 2000 : false),
   });
   const reviews = useQuery({
     queryKey: ["reviews", projectId],
@@ -170,7 +171,13 @@ export function ProductReview({ projectId }: { projectId: string }) {
                   <Icon className="size-4 text-slate-500" aria-hidden />
                   <span className="flex-1 truncate">{s.name}</span>
                   <span className="text-xs text-slate-500">
-                    {s.kind === "requirements" ? `${s.stats.words ?? 0} words` : `${s.stats.files ?? 0} files`}
+                    {s.status === "pending"
+                      ? "Importing…"
+                      : s.status === "failed"
+                        ? `Import failed${s.stats.error ? `: ${s.stats.error}` : ""}`
+                        : s.kind === "requirements"
+                          ? `${s.stats.words ?? 0} words`
+                          : `${s.stats.files ?? 0} files`}
                   </span>
                   <Button variant="ghost" aria-label={`Remove ${s.name}`} onClick={() => remove.mutate(s.id)}>
                     <Trash2 className="size-4" />

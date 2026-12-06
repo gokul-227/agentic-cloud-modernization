@@ -130,7 +130,9 @@ export type Source = {
   name: string;
   origin_url: string | null;
   size_bytes: number;
-  stats: Record<string, number>;
+  stats: Record<string, number | string>;
+  /** Git imports run in the background: pending -> ready | failed. Other kinds are always ready. */
+  status?: "pending" | "ready" | "failed";
   created_at: string;
 };
 export type TargetArchitecture = {
