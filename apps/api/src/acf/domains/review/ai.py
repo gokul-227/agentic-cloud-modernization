@@ -10,6 +10,7 @@ import posixpath
 import re
 
 from acf.config import Settings
+from acf.domains.review.analyzers import requirements as req_analyzer
 from acf.domains.review.analyzers.base import RawFinding, Snapshot
 from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, graph_digest, mapping_digest
 from acf.domains.review.gateway import NoModelAvailable, complete_json
@@ -17,6 +18,8 @@ from acf.domains.review.models import AREAS, SEVERITIES
 from acf.domains.review.postprocess import (
     build_facts,
     facts_digest,
+    guard_cloud_options,
+    guard_service_claims,
     new_drop_log,
     scrub_text,
     validate_against_facts,
@@ -70,7 +73,13 @@ MUST cite the exact file path and 1-based line that shows it, otherwise it is di
 what the analyzers detected deterministically (IaC tools, containers, serverless, CI, tests, observability,
 datastores, auth): NEVER claim something listed as present is missing (e.g. no "No infrastructure as code" or
 "beyond CloudFormation" when IaC exists, no "No CI" when CI exists), and do not suggest containers for a
-serverless workload unless the material shows a need; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices."""
+serverless workload unless the material shows a need; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices.
+requirements_refined MUST keep every listed non-functional requirement with its exact numbers (availability,
+latency, burst, RPO/RTO, residency, compliance, retention, budget, scale); for requirements-only input also
+consider the listed engineering considerations (queues for bursty jobs, idempotent webhooks, tax/FX sources,
+PDF generation, email deliverability, audit trail) and raise the important ones as findings; never assert that
+a cloud service holds a compliance certification (PCI DSS, HIPAA, SOC 2, ISO 27001, ...) — say "verify that X is
+in scope for Y" instead."""
 
 CLOUD_SYSTEM = """You are a principal cloud architect. Propose a target architecture for the product on ALL
 THREE clouds (AWS, Azure, Google Cloud), even if the customer uses none of them today.
@@ -197,7 +206,9 @@ Return ONLY a JSON object:
 "rehost"|"replatform"|"refactor"|"retain"|"retire", "why": str (1 sentence)}]}] (2-4 phases, in order),
  "risks": [str] (max 5), "rationale": str (2-4 sentences)}
 Rules: use ONLY component ids that appear in the graph; never state prices, currency amounts or
-percentages; data stores usually move before or with the services that use them."""
+percentages; data stores usually move before or with the services that use them. Strategy vocabulary:
+rehost = the same component lifted-and-shifted onto VMs or containers; replatform = moved onto a managed
+service (e.g. a self-run database to RDS / Cloud SQL / Azure Database is replatform, not rehost)."""
 STRATEGIES = ("rehost", "replatform", "refactor", "retain", "retire")
 
 
@@ -205,32 +216,100 @@ class InvalidNarrative(ValueError):
     pass
 
 
+_STRATEGY_SYNONYMS = {
+    "rehost": "rehost",
+    "liftandshift": "rehost",
+    "lift": "rehost",
+    "replatform": "replatform",
+    "liftandreshape": "replatform",
+    "liftandoptimize": "replatform",
+    "liftandoptimise": "replatform",
+    "migratetomanaged": "replatform",
+    "managed": "replatform",
+    "refactor": "refactor",
+    "rearchitect": "refactor",
+    "rebuild": "refactor",
+    "rewrite": "refactor",
+    "retain": "retain",
+    "keep": "retain",
+    "revisit": "retain",
+    "retire": "retire",
+    "decommission": "retire",
+    "remove": "retire",
+}
+# "why" text that shows the component lands on a managed service (so it is a replatform, not a rehost) ...
+_MANAGED = re.compile(
+    r"\b(managed|rds|aurora|cloud sql|alloydb|azure (database|sql|cache)|sql database|cosmos|elasticache|memorystore|"
+    r"dynamodb|firestore|spanner|sqs|sns|pub/?sub|service bus|event hubs?|msk|opensearch|cloud storage|s3|blob storage|"
+    r"amazon mq|cloud run|app service|container apps|app engine|elastic beanstalk|lambda|cloud functions)\b",
+    re.I,
+)
+# ... or is lifted unchanged onto VMs/containers (a rehost).
+_LIFT = re.compile(
+    r"\b(lift[- ]and[- ]shift|as[- ]is|unchanged|same (image|container|binary)|on (a )?vms?|ec2|"
+    r"compute engine|virtual machines?)\b",
+    re.I,
+)
+
+
+def _key(s: object) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def normalize_strategy(raw: object, why: str = "") -> str:
+    """Map the model's strategy wording onto the mapping table's vocabulary and fix mislabels:
+    a move onto a managed service is a replatform; an unchanged move onto VMs/containers is a rehost."""
+    k = _key(raw)
+    strategy = _STRATEGY_SYNONYMS.get(k) or next(
+        (v for syn, v in _STRATEGY_SYNONYMS.items() if len(syn) > 4 and syn in k), "replatform"
+    )
+    if strategy == "rehost" and _MANAGED.search(why) and not _LIFT.search(why):
+        return "replatform"
+    if strategy == "replatform" and _LIFT.search(why) and not _MANAGED.search(why):
+        return "rehost"
+    return strategy
+
+
+def _node_index(graph: dict) -> dict[str, str]:
+    """Separator/case-insensitive lookup of graph ids by id and display name (demo_db == demo-db == Demo DB)."""
+    idx: dict[str, str] = {}
+    for n in graph.get("nodes") or []:
+        nid = str(n["id"])
+        idx.setdefault(_key(nid), nid)
+    for n in graph.get("nodes") or []:
+        if n.get("name"):
+            idx.setdefault(_key(n["name"]), str(n["id"]))
+    return idx
+
+
 def validate_narrative(data: dict, graph: dict) -> dict:
     """Keep only phases/components that reference components in the graph. Raises when nothing is left."""
     known = {str(n["id"]) for n in graph.get("nodes") or []}
+    index = _node_index(graph)
     phases = []
     for p in (data.get("phases") if isinstance(data.get("phases"), list) else [])[:4]:
         if not isinstance(p, dict):
             continue
         comps = []
         for c in (p.get("components") if isinstance(p.get("components"), list) else [])[:20]:
-            if not isinstance(c, dict) or str(c.get("id")) not in known:
+            if not isinstance(c, dict):
+                continue
+            nid = str(c.get("id")) if str(c.get("id")) in known else index.get(_key(c.get("id") or c.get("name")))
+            if nid is None:
                 continue  # unknown component: dropped as unsupported
-            strategy = str(c.get("strategy") or "").lower()
-            comps.append(
-                {
-                    "id": str(c["id"]),
-                    "strategy": strategy if strategy in STRATEGIES else "replatform",
-                    "why": _clean(c.get("why"), 300),
-                }
-            )
+            why = guard_service_claims(_clean(c.get("why"), 300))
+            comps.append({"id": nid, "strategy": normalize_strategy(c.get("strategy"), why), "why": why})
         if comps:
             phases.append({"name": _clean(p.get("name"), 120) or f"Phase {len(phases) + 1}", "components": comps})
     if not phases:
         raise InvalidNarrative("no phases reference known components")
     # Free-text risks may mention a component id that is not in the graph; drop such sentences.
     ids_like = re.compile(r"`([a-z0-9_]+)`")
-    risks = [r for r in _strs(data.get("risks"), 5) if all(m in known for m in ids_like.findall(r))]
+    risks = [
+        guard_service_claims(r)
+        for r in _strs(data.get("risks"), 5)
+        if all(m in known or _key(m) in index for m in ids_like.findall(r))
+    ]
     # Per-component suggestion (first phase that mentions a component wins), keyed by graph id.
     strategies: dict[str, str] = {}
     for p in phases:
@@ -241,7 +320,7 @@ def validate_narrative(data: dict, graph: dict) -> dict:
         "phases": phases,
         "strategies": strategies,
         "risks": risks,
-        "rationale": _clean(data.get("rationale")),
+        "rationale": guard_service_claims(_clean(data.get("rationale"))),
     }
 
 
@@ -322,10 +401,25 @@ def digest(
     parts = [
         f"Product stage: {stage}. Preferred cloud: {cloud or 'undecided'}.",
         "Ground truth (deterministic, do not contradict): " + facts_digest(build_facts(profile, snap)),
-        "Profile: " + json.dumps(profile, default=str)[:1500],
+        "Profile: "
+        + json.dumps(
+            {k: v for k, v in profile.items() if k not in ("requirements_nfr", "requirements_engineering")},
+            default=str,
+        )[:1500],
     ]
     for name, text in requirements:
         parts.append(f"## Requirements document: {name}\n{text[:5000]}")
+    nfrs = profile.get("requirements_nfr") if isinstance(profile, dict) else None
+    if nfrs:
+        parts.append(
+            "Non-functional requirements (deterministic; keep every number in requirements_refined): "
+            + "; ".join(f"[{n.get('kind')}] {n.get('statement')}" for n in nfrs[:20])
+        )
+    eng = profile.get("requirements_engineering") if isinstance(profile, dict) else None
+    if eng:
+        parts.append(
+            "Engineering considerations implied by the requirements: " + "; ".join(e["title"] for e in eng[:12])
+        )
     if prior:
         parts.append(
             "Analyzer findings already reported: " + "; ".join(f"[{f.area}/{f.severity}] {f.title}" for f in prior[:40])
@@ -384,7 +478,7 @@ async def review(
             continue
         if guard_clouds(f.get("title"), allowed) != str(f.get("title") or ""):
             continue  # the title itself claims a cloud the code shows no evidence of
-        f = {**f, "description": guard_clouds(f.get("description"), allowed)}
+        f = {**f, "description": guard_service_claims(guard_clouds(f.get("description"), allowed))}
         cited = _cited(f)
         located = [(p, ln) for p, ln in cited if p in known]
         if snap and cited and not located and not requirements:
@@ -426,20 +520,20 @@ async def review(
                 )
             )
     out = validate_against_facts(out, facts, dropped)
+
+    def text_guard(x: object) -> str:
+        return guard_service_claims(scrub_text(guard_clouds(x, allowed), facts, dropped), dropped)
+
+    refined_raw = data.get("requirements_refined") if isinstance(data.get("requirements_refined"), list) else []
+    refined = [r for r in (text_guard(x) for x in refined_raw) if r]
+    nfrs = profile.get("requirements_nfr") if isinstance(profile, dict) else None
+    refined, reinserted = req_analyzer.preserve_nfrs(refined, nfrs if isinstance(nfrs, list) else [])
+    if reinserted:
+        dropped["nfr_reinserted"] = reinserted
     extra: dict[str, object] = {
-        "summary": scrub_text(guard_clouds(data.get("summary"), allowed), facts, dropped) or None,
-        "product_understanding": scrub_text(guard_clouds(data.get("product_understanding"), allowed), facts, dropped)
-        or None,
-        "requirements_refined": [
-            r
-            for r in (
-                scrub_text(guard_clouds(x, allowed), facts, dropped)
-                for x in (
-                    data.get("requirements_refined") if isinstance(data.get("requirements_refined"), list) else []
-                )
-            )
-            if r
-        ],
+        "summary": text_guard(data.get("summary")) or None,
+        "product_understanding": text_guard(data.get("product_understanding")) or None,
+        "requirements_refined": refined,
     }
     # In-memory only: the engine moves it to coverage.ai.dropped_ai.
     extra["dropped_ai"] = dropped
@@ -447,7 +541,7 @@ async def review(
     cdigest = cloud_digest(profile, mapping or [], requirements, extra.get("summary"), prior + out, stage, cloud)
     try:
         opts, _ = await cloud_options(settings, cdigest, preferred)
-        extra.update(opts)
+        extra.update(guard_cloud_options(opts, dropped))
     except (NoModelAvailable, InvalidCloudOptions) as exc:
         extra["partial"] = f"cloud options unavailable: {str(exc)[:300]}"
         if retryable(exc):

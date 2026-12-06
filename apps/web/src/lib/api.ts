@@ -172,6 +172,8 @@ export type Review = {
     dependencies?: { checked: boolean; pinned_dependencies?: number; vulnerable_packages?: number; error?: string; reason?: string };
     not_analysed?: Area[];
     files_analysed?: number;
+    /** Share of review areas the overall score covers (it averages only analysed areas). */
+    score_coverage?: { analysed: number; total: number; percent: number };
   };
   error: string | null;
   created_at: string;
@@ -212,7 +214,7 @@ export type Evidence = {
   packages?: number;
   advisories?: number;
 };
-export type Suggestion = { title: string; kind: "new" | "enhance"; why: string; effort: "S" | "M" | "L" | null };
+export type Suggestion = { title: string; kind: "new" | "enhance"; why: string; effort: "S" | "M" | "L" | null; origin?: "ai" | "requirements" };
 export type Finding = {
   id: string;
   review_id: string;

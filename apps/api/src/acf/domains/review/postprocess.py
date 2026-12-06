@@ -655,3 +655,76 @@ def validate_against_facts(
         f.description = scrub_text(f.description, facts, log)
         out.append(f)
     return out
+
+
+# --- 6. Service claims: AI must not assert compliance certifications or capabilities of cloud services ---
+# Known-false or misleading claim patterns seen in model output (every pattern must match one sentence).
+FALSE_CLAIMS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    # Spanner discourages monotonically increasing keys (hotspots); it does not provide sequential ids.
+    ("spanner_sequential", (re.compile(r"\bspanner\b", re.I),
+                            re.compile(r"sequential|monoton|auto[- ]?increment|gapless|no gaps", re.I))),
+    # An email service is not where card data belongs; "PCI-validated email" is not a meaningful claim.
+    ("email_pci", (re.compile(r"\b(ses|simple email service|sendgrid|mailgun|postmark|communication services)\b", re.I),
+                   re.compile(r"\bpci\b", re.I))),
+    ("dynamodb_joins", (re.compile(r"\bdynamodb\b", re.I), re.compile(r"\b(joins?|relational queries)\b", re.I),
+                        re.compile(r"\b(supports?|native|built[- ]in)\b", re.I))),
+)  # fmt: skip
+_CERTS = r"pci(?:[- ]?dss)?|hipaa|soc ?[123]|iso ?27001|fedramp|hitrust|irap|gdpr"
+_CERT = re.compile(
+    rf"\b({_CERTS})\b[^.]*?\b(validated|certified|certification|compliant|compliance|accredited|attested)\b"
+    rf"|\b(validated|certified|compliant|accredited|attested)\b[^.]*?\b({_CERTS})\b",
+    re.I,
+)
+_SERVICE = re.compile(
+    r"\b(aws|amazon|azure|google|gcp|cloud run|cloud sql|spanner|firestore|bigquery|s3|ec2|ecs|eks|fargate|lambda|"
+    r"rds|aurora|dynamodb|cognito|ses|sns|sqs|pinpoint|secrets? manager|key vault|cosmos ?db|app service|aks|gke|"
+    r"sendgrid|mailgun|cloudflare|vercel|heroku|supabase|firebase|identity platform|entra)\b",
+    re.I,
+)
+# Small vetted table: (service, certification) pairs that are long-standing and publicly documented.
+VETTED_CLAIMS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (re.compile(r"\bstripe\b", re.I), re.compile(r"\bpci", re.I)),
+)
+_VERIFY = re.compile(r"\b(verify|confirm|check)\b", re.I)
+VERIFY_NOTE = " (verify in the provider's current compliance documentation)"
+
+
+def guard_service_claims(text: object, log: dict | None = None) -> str:
+    """Drop sentences matching known-false service claims; mark unvetted compliance claims about a cloud
+    service as something to verify (counted in ``log`` as service_claim_false / service_claim_unverified)."""
+    keep = []
+    for p in re.split(r"(?<=[.!?])\s+", str(text or "")):
+        if not p:
+            continue
+        if any(all(rx.search(p) for rx in pats) for _, pats in FALSE_CLAIMS):
+            _count(log, "sentences", "service_claim_false")
+            continue
+        if _CERT.search(p) and _SERVICE.search(p) and not _VERIFY.search(p):
+            if not any(s.search(p) and c.search(p) for s, c in VETTED_CLAIMS):
+                _count(log, "sentences", "service_claim_unverified")
+                end = "." if p.rstrip().endswith(".") else ""
+                p = p.rstrip(" .") + VERIFY_NOTE + end
+        keep.append(p)
+    return " ".join(keep).strip()
+
+
+def guard_cloud_options(opts: dict, log: dict | None = None) -> dict:
+    """Apply ``guard_service_claims`` to every free-text field of validated cloud options (in place)."""
+    for o in (opts.get("cloud_options") or {}).values():
+        if not isinstance(o, dict):
+            continue
+        o["overview"] = guard_service_claims(o.get("overview"), log)
+        for key in ("strengths", "trade_offs", "migration_steps"):
+            o[key] = [x for x in (guard_service_claims(s, log) for s in o.get(key) or []) if x]
+        for c in o.get("components") or []:
+            if isinstance(c, dict):
+                c["why"] = guard_service_claims(c.get("why"), log)
+        rc = o.get("relative_cost")
+        if isinstance(rc, dict):
+            rc["reasoning"] = guard_service_claims(rc.get("reasoning"), log)
+    ta = opts.get("target_architecture")
+    if isinstance(ta, dict):  # shares component dicts with its option; the overview string is a copy
+        ta["overview"] = guard_service_claims(ta.get("overview"))
+    if "recommendation_reason" in opts:
+        opts["recommendation_reason"] = guard_service_claims(opts.get("recommendation_reason"), log)
+    return opts
