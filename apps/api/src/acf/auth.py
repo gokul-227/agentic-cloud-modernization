@@ -2,6 +2,8 @@
 locally) and organization API keys.
 
 Production never accepts dev tokens: Settings refuses auth_mode=dev outside development/test.
+auth_mode=demo (public demo deployments) issues the same HS256 tokens, but only after a shared
+passcode check, and requires a non-default signing secret.
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ class Identity:
 
 # ---------------------------------------------------------------- dev tokens
 def issue_dev_token(settings: Settings, *, subject: str, email: str, name: str) -> str:
-    if settings.auth_mode != "dev":
+    if settings.auth_mode not in ("dev", "demo"):
         raise Unauthorized("Dev tokens are disabled")
     now = datetime.now(UTC)
     payload = {
@@ -85,7 +87,9 @@ async def authenticate_bearer(settings: Settings, session: AsyncSession, token: 
     if token.startswith(API_KEY_PREFIX):
         return await _authenticate_api_key(session, token)
     try:
-        claims = _decode_dev(settings, token) if settings.auth_mode == "dev" else _decode_workos(settings, token)
+        claims = (
+            _decode_dev(settings, token) if settings.auth_mode in ("dev", "demo") else _decode_workos(settings, token)
+        )
     except jwt.PyJWTError as exc:
         raise Unauthorized("Invalid or expired token") from exc
     subject = str(claims["sub"])

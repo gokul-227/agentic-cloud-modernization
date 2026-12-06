@@ -9,7 +9,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { NAV } from "@/components/nav";
 import { Loading } from "@/components/ui";
 import { session } from "@/lib/api";
-import { useCurrentMembership } from "@/lib/hooks";
+import { useAuthMode, useCurrentMembership } from "@/lib/hooks";
 
 const BRAND = process.env.NEXT_PUBLIC_BRAND_NAME ?? "Agentic Cloud Factory";
 
@@ -17,6 +17,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
   const qc = useQueryClient();
+  const authMode = useAuthMode();
   const { data: me, membership, isLoading, isFetching, error } = useCurrentMembership();
   useEffect(() => {
     if (!session.token()) router.replace("/login/");
@@ -110,6 +111,11 @@ export default function AppLayout({ children }: { children: ReactNode }) {
         </nav>
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
+        {authMode === "demo" && (
+          <div role="status" className="bg-amber-100 px-6 py-1 text-center text-xs font-medium text-amber-900 dark:bg-amber-900 dark:text-amber-100">
+            Demo environment: data is shared and may be reset.
+          </div>
+        )}
         <header className="flex items-center justify-end gap-2 border-b border-slate-200 bg-white px-6 py-2.5 dark:border-slate-800 dark:bg-slate-900">
           <span className="mr-auto text-sm text-slate-500 md:hidden">{membership.organization.name}</span>
           <span className="hidden text-sm text-slate-500 sm:inline">

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+import logging
 import re
 import uuid
 from datetime import datetime
@@ -49,6 +51,36 @@ async def dev_token(body: DevTokenIn, settings: SettingsDep) -> TokenOut:
             settings, subject=f"dev|{body.email.lower()}", email=str(body.email), name=body.name
         )
     )
+
+
+class DemoTokenIn(DevTokenIn):
+    passcode: str = Field(min_length=1, max_length=500)
+
+
+class AuthConfigOut(BaseModel):
+    mode: str
+
+
+_log = logging.getLogger("acf.auth")
+
+
+@router.get("/auth/config", response_model=AuthConfigOut, tags=["auth"])
+async def auth_config(settings: SettingsDep) -> AuthConfigOut:
+    """Public: which sign-in flow the web app should show."""
+    return AuthConfigOut(mode=settings.auth_mode)
+
+
+@router.post("/auth/demo-token", response_model=TokenOut, tags=["auth"])
+async def demo_token(body: DemoTokenIn, settings: SettingsDep) -> TokenOut:
+    """Passcode sign-in for public demo deployments. 404 unless ACF_AUTH_MODE=demo."""
+    if settings.auth_mode != "demo" or settings.demo_passcode is None:
+        raise ProblemError(404, "not_found", "Not found")
+    expected = settings.demo_passcode.get_secret_value().encode()
+    if not hmac.compare_digest(body.passcode.encode(), expected):
+        _log.warning("demo sign-in rejected: wrong passcode")
+        raise ProblemError(401, "unauthorized", "Invalid passcode")
+    email = str(body.email).lower()
+    return TokenOut(access_token=issue_dev_token(settings, subject=f"demo|{email}", email=email, name=body.name))
 
 
 class OrgOut(BaseModel):

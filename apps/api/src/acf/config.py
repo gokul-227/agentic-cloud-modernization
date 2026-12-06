@@ -8,6 +8,8 @@ from typing import Literal
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DEFAULT_DEV_TOKEN_SECRET = "dev-only-not-a-secret-change-me-32bytes!"  # noqa: S105 - public dev default
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="ACF_", env_file=(".env", "../../.env.dev"), extra="ignore")
@@ -22,8 +24,10 @@ class Settings(BaseSettings):
     migration_database_url: str
     redis_url: str = "redis://127.0.0.1:56390/0"
 
-    auth_mode: Literal["dev", "workos"] = "dev"
-    dev_token_secret: SecretStr = SecretStr("dev-only-not-a-secret-change-me-32bytes!")
+    auth_mode: Literal["dev", "workos", "demo"] = "dev"
+    dev_token_secret: SecretStr = SecretStr(_DEFAULT_DEV_TOKEN_SECRET)
+    # Shared passcode for the public demo deployment (auth_mode=demo only).
+    demo_passcode: SecretStr | None = None
     access_token_ttl_seconds: int = 3600
     workos_client_id: str | None = None
     workos_issuer: str = "https://api.workos.com"
@@ -80,6 +84,14 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _safe_production(self) -> Settings:
+        if self.auth_mode == "demo":
+            passcode = self.demo_passcode.get_secret_value() if self.demo_passcode else ""
+            if len(passcode) < 16:
+                raise ValueError("ACF_DEMO_PASSCODE (>=16 chars) is required when auth_mode=demo")
+            secret = self.dev_token_secret.get_secret_value()
+            if secret == _DEFAULT_DEV_TOKEN_SECRET or len(secret) < 32:
+                raise ValueError("ACF_DEV_TOKEN_SECRET must be a non-default value of >=32 chars when auth_mode=demo")
+            return self
         if self.environment in ("staging", "production"):
             if self.auth_mode == "dev":
                 raise ValueError("ACF_AUTH_MODE=dev is forbidden outside development/test")

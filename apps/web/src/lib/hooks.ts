@@ -17,3 +17,14 @@ export function useCurrentMembership() {
 export function newIdempotencyKey() {
   return crypto.randomUUID();
 }
+
+/** Sign-in flow the API is configured for ("dev" | "workos" | "demo"). */
+export function useAuthMode(): string | undefined {
+  const { data } = useQuery({
+    queryKey: ["auth-config"],
+    queryFn: () => api<{ mode: string }>("/api/v1/auth/config", { org: false }),
+    staleTime: Infinity,
+    retry: 1,
+  });
+  return data?.mode;
+}
