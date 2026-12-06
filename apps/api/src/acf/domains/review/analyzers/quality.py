@@ -21,12 +21,12 @@ def _complexity(node: ast.AST) -> int:
 def scan(snap: Snapshot) -> list[RawFinding]:
     big, long_fn, complex_fn, todos = [], [], [], []
     windows: dict[str, list[tuple[str, int]]] = defaultdict(list)
-    for f in snap.text_files():
+    for f in snap.code_files():
         ext = posixpath.splitext(f.path)[1].lower()
         if ext not in CODE or not f.text:
             continue
         lines = f.text.splitlines()
-        if len(lines) > 800 and not re.search(r"(generated|\.min\.|migrations?/|_pb2)", f.path):
+        if len(lines) > 800 and not re.search(r"migrations?/", f.path):
             big.append({"type": "code", "path": f.path, "line": 1, "snippet": f"{len(lines)} lines"})
         for i, ln in enumerate(lines, 1):
             if re.search(r"\b(TODO|FIXME|HACK|XXX)\b", ln):

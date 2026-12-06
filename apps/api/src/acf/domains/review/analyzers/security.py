@@ -262,7 +262,7 @@ def _ext(path: str) -> str:
 
 def scan(snap: Snapshot) -> list[RawFinding]:
     hits: dict[str, list[dict[str, object]]] = {}
-    for f in snap.text_files():
+    for f in snap.code_files():
         assert f.text is not None
         ext = _ext(f.path)
         for rule in RULES:

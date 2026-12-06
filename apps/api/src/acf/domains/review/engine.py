@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -30,7 +31,7 @@ from acf.domains.review.analyzers import (
     requirements,
     security,
 )
-from acf.domains.review.analyzers.base import RawFinding, Snapshot, load_zip
+from acf.domains.review.analyzers.base import RawFinding, Snapshot, dedup, load_zip
 from acf.domains.review.gateway import NoModelAvailable, providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
 from acf.domains.workspace.models import Project
@@ -48,16 +49,41 @@ def blob_path(settings: Settings, org_id: uuid.UUID, key: str) -> Path:
     return Path(settings.data_dir) / str(org_id) / key
 
 
+DECAY = 0.8  # each further distinct issue in an area counts 80% of the previous one
+DEP_FACTOR = 0.5  # dependency advisories: reachability is unknown, so half weight ...
+DEP_CAP = 30.0  # ... and at most this much penalty per area from all vulnerable packages together
+SCALE = 60.0  # penalty at which an area score falls to 100 * e^-1 (about 37)
+
+
 def score(findings: list[RawFinding], analysed: set[str]) -> tuple[dict[str, object], float | None]:
+    """Per-area score 0-100 and the overall mean of analysed areas.
+
+    For each area:
+      1. every finding is one distinct issue (analyzers already group hits per rule, dependencies per
+         package) with weight w = WEIGHT[severity], times confidence for AI findings;
+      2. dependency findings (dep.*) get w * DEP_FACTOR and their summed penalty is capped at DEP_CAP,
+         since a static review cannot tell whether vulnerable code is reachable;
+      3. the other issues are sorted by weight and the i-th (0-based) contributes w * DECAY**i
+         (diminishing returns: the tenth medium issue matters less than the first critical);
+      4. score = round(100 * exp(-penalty / SCALE)).
+    One critical issue gives ~66, a critical plus a few highs ~45-50, a deliberately vulnerable app with
+    many critical/high issues falls towards 10-20; the score only reaches 0 asymptotically."""
     scores: dict[str, object] = {}
     for area in AREAS:
         if area not in analysed:
             scores[area] = None
             continue
-        penalty = sum(
-            WEIGHT[f.severity] * (f.confidence if f.origin == "ai" else 1) for f in findings if f.area == area
-        )
-        scores[area] = max(0, round(100 - penalty))
+        own, deps = [], 0.0
+        for f in findings:
+            if f.area != area:
+                continue
+            w = WEIGHT.get(f.severity, 0) * (f.confidence if f.origin == "ai" else 1)
+            if f.rule_id.startswith("dep."):
+                deps += w * DEP_FACTOR
+            else:
+                own.append(w)
+        penalty = sum(w * DECAY**i for i, w in enumerate(sorted(own, reverse=True))) + min(deps, DEP_CAP)
+        scores[area] = max(0, round(100 * math.exp(-penalty / SCALE)))
     vals = [v for v in scores.values() if isinstance(v, int)]
     return scores, (round(sum(vals) / len(vals), 1) if vals else None)
 
@@ -222,6 +248,10 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         coverage["ai"] = {"used": False, "reason": "no model provider configured" if snap or reqs else "no sources"}
     coverage["not_analysed"] = [a for a in AREAS if a not in analysed]
     coverage["files_analysed"] = len(snap.files) if snap else 0
+    if snap is not None:
+        coverage["excluded"] = snap.exclusion_stats()
+    tf = profile.get("terraform") if isinstance(profile.get("terraform"), dict) else {}
+    found = dedup(found, {"tf-version-constraints"} if tf.get("version_constraints") else set())
 
     scores, overall = score(found, analysed)
     if extra:

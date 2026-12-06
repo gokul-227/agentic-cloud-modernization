@@ -16,6 +16,56 @@ def _ev(path: str, text: str, idx: int) -> dict[str, object]:
     return {"type": "code", "path": path, "line": ln, "snippet": snippet(text, ln)}
 
 
+WORKLOAD = re.compile(r"(?m)^\s*kind:\s*(Deployment|StatefulSet|DaemonSet|Pod|Job|CronJob|ReplicaSet)\b")
+# required_version / required_providers (usually in versions.tf) pin Terraform and provider versions.
+TF_CONSTRAINT = re.compile(r"(?m)^\s*required_version\s*=|required_providers\s*\{[^}]*version\s*=", re.S)
+
+
+def _is_kustomize(base: str, text: str) -> bool:
+    """Kustomization files and Kustomize Components reference/patch workloads; they are not workloads."""
+    return base in ("kustomization.yaml", "kustomization.yml") or bool(
+        re.search(r"(?m)^apiVersion:\s*kustomize\.config\.k8s\.io/|^kind:\s*(Kustomization|Component)\s*$", text)
+    )
+
+
+def _yaml_docs(text: str) -> list[tuple[int, str]]:
+    """(offset, document) for each ``---``-separated YAML document."""
+    starts = [0] + [m.end() for m in re.finditer(r"(?m)^---[^\n]*(\n|$)", text)]
+    ends = [m.start() for m in re.finditer(r"(?m)^---[^\n]*(\n|$)", text)] + [len(text)]
+    return [(s, text[s:e]) for s, e in zip(starts, ends, strict=True)]
+
+
+def _image_matches(dirname: str, images: set[str]) -> bool:
+    """A Dockerfile in ``result/`` builds e.g. ``result`` or ``examplevotingapp_result``."""
+    return bool(dirname) and any(
+        img == dirname or dirname in re.split(r"[_.\-]", img) or img.endswith(dirname) for img in images
+    )
+
+
+def _k8s_runtime_users(files: list) -> tuple[set[str], int]:
+    """Image names (last path segment, no tag) of Kubernetes workloads that force a non-root user
+    (runAsNonRoot: true or runAsUser > 0), and the number of distinct workload images seen."""
+    nonroot: set[str] = set()
+    images: set[str] = set()
+    for f in files:
+        if not f.path.endswith((".yml", ".yaml")):
+            continue
+        for _, doc in _yaml_docs(f.text or ""):
+            if not WORKLOAD.search(doc):
+                continue
+            names = {
+                m.group(1).split("/")[-1].split("@")[0].split(":")[0].lower()
+                for m in re.finditer(r"(?m)^\s*-?\s*image:\s*[\"']?([^\s\"']+)", doc)
+            }
+            images |= names
+            safe = re.search(r"runAsNonRoot:\s*true", doc) or any(
+                int(u) > 0 for u in re.findall(r"runAsUser:\s*(\d+)", doc)
+            )
+            if safe and not re.search(r"runAsUser:\s*0\b", doc):
+                nonroot |= names
+    return nonroot, len(images)
+
+
 def scan(snap: Snapshot) -> list[RawFinding]:
     out: list[RawFinding] = []
     groups: dict[str, list[dict[str, object]]] = {}
@@ -23,12 +73,22 @@ def scan(snap: Snapshot) -> list[RawFinding]:
     def hit(rule: str, path: str, text: str, idx: int) -> None:
         groups.setdefault(rule, []).append(_ev(path, text, idx))
 
-    for f in snap.text_files():
+    files = list(snap.code_files())
+    nonroot_images, workloads = _k8s_runtime_users(files)
+    tf_files = [f for f in files if f.path.endswith(".tf")]
+    if tf_files and not any(TF_CONSTRAINT.search(f.text or "") for f in tf_files):
+        first = tf_files[0]
+        hit("iac.tf-no-version-constraints", first.path, first.text or "", 0)
+    for f in files:
         t = f.text or ""
         base = posixpath.basename(f.path).lower()
         if base.startswith("dockerfile"):
             if not re.search(r"(?m)^\s*USER\s+(?!root\b)\S+", t):
-                hit("iac.docker-root", f.path, t, 0)
+                name = posixpath.basename(posixpath.dirname(f.path)).lower()
+                mitigated = _image_matches(name, nonroot_images) or (
+                    not name and workloads > 0 and len(nonroot_images) == workloads
+                )
+                hit("iac.docker-root-mitigated" if mitigated else "iac.docker-root", f.path, t, 0)
             for m in re.finditer(r"(?mi)^\s*FROM\s+(\S+)", t):
                 image = m.group(1)
                 if ":" not in image.split("/")[-1] or image.endswith(":latest"):
@@ -65,15 +125,19 @@ def scan(snap: Snapshot) -> list[RawFinding]:
                 body = t[m.end() : m.end() + 3000].split("\nresource ")[0]
                 if "tags" not in body:
                     hit("cost.untagged", f.path, t, m.start())
-        elif f.path.endswith((".yml", ".yaml")) and re.search(
-            r"(?m)^\s*kind:\s*(Deployment|StatefulSet|DaemonSet|Pod)\b", t
-        ):
-            for m in re.finditer(r"privileged:\s*true", t):
-                hit("iac.k8s-privileged", f.path, t, m.start())
-            if "containers:" in t and "resources:" not in t:
-                hit("iac.k8s-no-limits", f.path, t, t.index("containers:"))
-            if "containers:" in t and not re.search(r"(readiness|liveness)Probe", t):
-                hit("iac.k8s-no-probes", f.path, t, t.index("containers:"))
+        elif f.path.endswith((".yml", ".yaml")) and not _is_kustomize(base, t):
+            for start, doc in _yaml_docs(t):
+                if not WORKLOAD.search(doc):
+                    continue
+                for m in re.finditer(r"privileged:\s*true", doc):
+                    hit("iac.k8s-privileged", f.path, t, start + m.start())
+                if "containers:" not in doc:
+                    continue
+                at = start + doc.index("containers:")
+                if "resources:" not in doc:
+                    hit("iac.k8s-no-limits", f.path, t, at)
+                if not re.search(r"(readiness|liveness|startup)Probe", doc):
+                    hit("iac.k8s-no-probes", f.path, t, at)
 
     meta = {
         "iac.docker-root": (
@@ -82,6 +146,25 @@ def scan(snap: Snapshot) -> list[RawFinding]:
             "Container runs as root",
             "The image has no non-root USER, so a container escape or RCE runs as root.",
             "Add a dedicated user and `USER` instruction.",
+            "S",
+        ),
+        "iac.docker-root-mitigated": (
+            "security",
+            "info",
+            "Image defaults to root (non-root enforced in Kubernetes)",
+            "The Dockerfile has no non-root USER, but the Kubernetes workload running this image sets "
+            "runAsNonRoot/runAsUser to a non-zero user, so the container does not run as root there. Other "
+            "runtimes (docker run, Compose) would still start it as root.",
+            "Add a `USER` instruction so the image is non-root everywhere, not only in Kubernetes.",
+            "S",
+        ),
+        "iac.tf-no-version-constraints": (
+            "architecture",
+            "low",
+            "Terraform and provider versions are not constrained",
+            "No required_version or required_providers version constraints were found (usually in versions.tf), "
+            "so a new Terraform or provider major version can change plans unexpectedly.",
+            "Add a terraform { required_version = ... required_providers { ... version = ... } } block.",
             "S",
         ),
         "iac.docker-latest": (

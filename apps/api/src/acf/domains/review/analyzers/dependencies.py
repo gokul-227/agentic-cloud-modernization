@@ -86,33 +86,50 @@ async def scan(snap: Snapshot, client: httpx.AsyncClient | None = None) -> tuple
     finally:
         if own:
             await client.aclose()
-    per_pkg: dict[tuple[str, str, str, str], list[tuple[str, str, str]]] = {}
-    for vid, pkgs in hits.items():
+    return group(hits, details), {
+        **stats,
+        "vulnerable_packages": len({(d[0], d[1]) for ds in hits.values() for d in ds}),
+    }
+
+
+def group(hits: dict[str, list[tuple[str, str, str, str]]], details: dict[str, dict]) -> list[RawFinding]:
+    """One finding per (ecosystem, package) listing every manifest/version and advisory; severity is the
+    worst advisory's. A package pinned in several manifests (monorepos, lockfile + requirements) is one issue."""
+    pkgs: dict[tuple[str, str], dict[str, object]] = {}
+    for vid, deps in hits.items():
         d = details.get(vid, {})
-        for p in pkgs:
-            per_pkg.setdefault(p, []).append((vid, _severity(d), d.get("summary") or vid))
+        for eco, name, ver, path in deps:
+            g = pkgs.setdefault((eco, name), {"locs": {}, "vulns": {}})
+            g["locs"][(path, ver)] = None  # type: ignore[index]
+            g["vulns"][vid] = (_severity(d), d.get("summary") or vid)  # type: ignore[index]
     out = []
-    for (eco, name, ver, path), vulns in per_pkg.items():
-        worst = min((v[1] for v in vulns), key=SEV_ORDER.index)
-        ids = ", ".join(v[0] for v in vulns[:5]) + (" …" if len(vulns) > 5 else "")
+    for (eco, name), g in sorted(pkgs.items()):
+        locs: list[tuple[str, str]] = list(g["locs"])  # type: ignore[call-overload]
+        vulns: dict[str, tuple[str, str]] = g["vulns"]  # type: ignore[assignment]
+        ordered = sorted(vulns.items(), key=lambda kv: (SEV_ORDER.index(kv[1][0]), kv[0]))
+        worst = ordered[0][1][0]
+        versions = sorted({v for _, v in locs})
+        manifests = sorted({p for p, _ in locs})
+        ids = ", ".join(v for v, _ in ordered[:10]) + (" …" if len(ordered) > 10 else "")
+        n = len(ordered)
         out.append(
             RawFinding(
                 "security",
                 worst,
-                f"Vulnerable dependency: {name} {ver}",
-                f"{eco} package {name}@{ver} has {len(vulns)} known vulnerabilit{'y' if len(vulns) == 1 else 'ies'} "
-                f"({ids}). {vulns[0][2]}",
-                f"Upgrade {name} to a fixed version (see the advisories) and re-run tests.",
+                f"Vulnerable dependency: {name} {', '.join(versions[:3])}{' …' if len(versions) > 3 else ''}",
+                f"{eco} package {name} ({', '.join(versions)}) has {n} known vulnerabilit{'y' if n == 1 else 'ies'} "
+                f"({ids}), pinned in {len(manifests)} manifest{'s' if len(manifests) != 1 else ''}: "
+                f"{', '.join(manifests[:5])}{' …' if len(manifests) > 5 else ''}. Worst: {ordered[0][1][1]}",
+                f"Upgrade {name} to a fixed version (see the advisories) in every listed manifest and re-run tests.",
                 "dep.osv",
                 [
-                    {"type": "code", "path": path, "snippet": f"{name}=={ver}"},
+                    *[{"type": "code", "path": p, "snippet": f"{name}=={v}"} for p, v in locs[:10]],
                     *[
-                        {"type": "advisory", "id": v[0], "url": f"https://osv.dev/vulnerability/{v[0]}"}
-                        for v in vulns[:5]
+                        {"type": "advisory", "id": v, "url": f"https://osv.dev/vulnerability/{v}"}
+                        for v, _ in ordered[:10]
                     ],
                 ],
-                "S",
+                "S" if len(manifests) == 1 else "M",
             )
         )
-    stats["vulnerable_packages"] = len(out)
-    return out, stats
+    return out

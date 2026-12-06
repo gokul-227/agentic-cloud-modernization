@@ -6,7 +6,7 @@ import posixpath
 import re
 from collections import Counter
 
-from acf.domains.review.analyzers.base import RawFinding, Snapshot
+from acf.domains.review.analyzers.base import LOCKFILES, RawFinding, Snapshot
 
 LANGS = {
     ".py": "Python",
@@ -77,7 +77,84 @@ DATASTORES = {
     "SQLite": r"sqlite",
     "Elasticsearch": r"elasticsearch",
 }
-OBSERVABILITY = r"opentelemetry|sentry|datadog|prometheus|newrelic|honeycomb|structlog|pino|winston"
+OBSERVABILITY = re.compile(
+    r"opentelemetry|@opentelemetry/|go\.opentelemetry\.io|otel[-_]?(collector|exporter|sdk)|\botlp\b"
+    r"|sentry|datadog|dd-trace|ddtrace|newrelic|new_relic|@newrelic/|honeycomb|structlog|\bpino\b|winston"
+    r"|prometheus|prom-client|micrometer"
+    r"|aws-lambda-powertools|@aws-lambda-powertools/|aws_lambda_powertools|aws-xray-sdk|aws_xray_sdk"
+    r"|tracing:\s*active|tracingconfig|amazon-cloudwatch-agent|cloudwatchagent"
+    r"|cloudwatch[-_]?agent|applicationinsights|application ?insights|azure-monitor-opentelemetry"
+    r"|google-cloud-logging|google-cloud-trace|@google-cloud/(logging|trace-agent|opentelemetry)"
+    r"|cloud\.google\.com/go/(logging|trace)|elastic-apm|elasticapm|dynatrace|appdynamics|grafana|loki|jaeger"
+    r"|zipkin|bugsnag|rollbar|honeybadger|splunk",
+    re.I,
+)
+# CI/CD configuration: paths (prefix match) and file names anywhere in the tree.
+CI_PREFIXES = (
+    ".github/workflows/",
+    ".gitlab-ci",
+    ".circleci/",
+    "azure-pipelines",
+    ".azure-pipelines/",
+    "jenkinsfile",
+    "bitbucket-pipelines",
+    ".drone.yml",
+    ".drone.yaml",
+    ".travis.yml",
+    "amplify.yml",
+    "amplify-ci/",
+    "buildspec",
+    "cloudbuild.",
+    "skaffold.",
+    ".buildkite/",
+    "codemagic.yaml",
+    "appveyor.yml",
+    ".woodpecker",
+    ".tekton/",
+    "tekton/",
+    "wercker.yml",
+    "codefresh.yml",
+    ".harness/",
+    "earthfile",
+)
+CI_NAMES = re.compile(
+    r"(^|/)(\.gitlab-ci\.ya?ml|jenkinsfile[^/]*|azure-pipelines[^/]*\.ya?ml|buildspec[^/]*\.ya?ml|cloudbuild[^/]*\.ya?ml"
+    r"|amplify\.ya?ml|bitbucket-pipelines\.yml|\.drone\.ya?ml|skaffold[^/]*\.ya?ml|\.travis\.yml|appspec\.ya?ml)$"
+    r"|(^|/)(\.circleci|\.github/workflows|amplify-ci|\.buildkite|\.tekton)/",
+    re.I,
+)
+
+
+def has_ci(paths: list[str]) -> bool:
+    return any(p.lower().startswith(CI_PREFIXES) or CI_NAMES.search(p) for p in paths)
+
+
+def terraform_profile(snap: Snapshot) -> dict[str, object]:
+    """Terraform layout signals. A reusable module (no backend, declares variables and outputs, and ships
+    examples/ or configures no provider itself) has no lock file by convention and pins providers via
+    required_providers, usually in versions.tf."""
+    tf = [f for f in snap.text_files() if f.path.endswith(".tf")]
+    if not tf:
+        return {"present": False, "is_module": False, "version_constraints": False}
+    text = "\n".join(f.text or "" for f in tf)
+    root = [f for f in tf if "/" not in f.path]
+    root_text = "\n".join(f.text or "" for f in root)
+    has_backend = bool(re.search(r"(?m)^\s*backend\s+\"\w+\"|^\s*cloud\s*\{", text))
+    has_vars = bool(re.search(r"(?m)^\s*variable\s+\"", root_text or text))
+    has_outputs = bool(re.search(r"(?m)^\s*output\s+\"", root_text or text))
+    examples = any(re.match(r"(examples?|test|tests)/", f.path) for f in tf)
+    configures_provider = bool(re.search(r"(?m)^\s*provider\s+\"", root_text))
+    return {
+        "present": True,
+        "is_module": not has_backend and has_vars and has_outputs and (examples or not configures_provider),
+        "version_constraints": bool(
+            re.search(r"(?m)^\s*required_version\s*=", text)
+            or re.search(r"required_providers\s*\{[^}]*version\s*=", text, re.S)
+        ),
+        "lockfile": any(posixpath.basename(p) == ".terraform.lock.hcl" for p in snap.files),
+    }
+
+
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(_test|\.test|\.spec|_spec)\.\w+$|(^|/)test_[^/]+\.py$")
 
 
@@ -100,7 +177,8 @@ def _manifests(snap: Snapshot) -> str:
 def profile(snap: Snapshot) -> dict[str, object]:
     langs: Counter[str] = Counter()
     loc = 0
-    for f in snap.text_files():
+    tf = terraform_profile(snap)
+    for f in snap.code_files():  # vendored/generated/minified code is not the product's own LOC
         lang = LANGS.get(posixpath.splitext(f.path)[1].lower())
         if lang and f.text:
             n = f.text.count("\n") + 1
@@ -128,19 +206,7 @@ def profile(snap: Snapshot) -> dict[str, object]:
         "datastores": sorted(k for k, p in DATASTORES.items() if re.search(p, manifests)),
         "has_tests": any(TEST_PATH.search(p) for p in paths),
         "test_files": sum(1 for p in paths if TEST_PATH.search(p)),
-        "has_ci": any(
-            p.startswith(
-                (
-                    ".github/workflows/",
-                    ".gitlab-ci",
-                    ".circleci/",
-                    "azure-pipelines",
-                    "Jenkinsfile",
-                    "bitbucket-pipelines",
-                )
-            )
-            for p in paths
-        ),
+        "has_ci": has_ci(paths),
         "has_docker": any(posixpath.basename(p).lower().startswith("dockerfile") for p in paths),
         "has_iac": any(
             p.endswith((".tf", ".bicep"))
@@ -154,15 +220,59 @@ def profile(snap: Snapshot) -> dict[str, object]:
             for f in snap.text_files()
             if f.path.endswith((".yml", ".yaml"))
         ),
-        "has_observability": bool(re.search(OBSERVABILITY, manifests)),
+        "has_observability": has_observability(snap, manifests),
         "has_readme": any(posixpath.basename(p).lower().startswith("readme") for p in paths),
         "has_license": any(posixpath.basename(p).lower().startswith(("license", "licence")) for p in paths),
-        "has_lockfile": any(
-            posixpath.basename(p)
-            in ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Pipfile.lock", "go.sum")
-            for p in paths
-        ),
+        "has_lockfile": any(posixpath.basename(p).lower() in LOCKFILES for p in paths),
+        "needs_lockfile": needs_lockfile(snap, tf),
+        "terraform": tf,
     }
+
+
+# Manifests whose resolved versions are only reproducible with a lock file.
+LOCKABLE = {
+    "package.json",
+    "pyproject.toml",
+    "pipfile",
+    "go.mod",
+    "gemfile",
+    "composer.json",
+    "cargo.toml",
+    "pubspec.yaml",
+    "podfile",
+}
+
+
+def needs_lockfile(snap: Snapshot, tf: dict[str, object]) -> bool:
+    """True when the repo declares dependencies that a lock file would pin. Fully ``==``-pinned
+    requirements files are already locked; a reusable Terraform module has no lock file by convention."""
+    for f in snap.code_files():
+        base = posixpath.basename(f.path).lower()
+        if base in LOCKABLE:
+            return True
+        if base.startswith("requirements") and base.endswith(".txt"):
+            reqs = [
+                ln.strip() for ln in (f.text or "").splitlines() if ln.strip() and not ln.strip().startswith(("#", "-"))
+            ]
+            if any("==" not in ln and "@" not in ln for ln in reqs):
+                return True
+    return bool(tf.get("present") and not tf.get("is_module"))
+
+
+def has_observability(snap: Snapshot, manifests: str) -> bool:
+    """Tracing/metrics/error-tracking libraries in manifests, or platform tracing/agents in IaC and code
+    (X-Ray ``Tracing: Active``, Powertools, OpenTelemetry, CloudWatch agent, Application Insights, ...)."""
+    if OBSERVABILITY.search(manifests):
+        return True
+    budget = 5_000_000
+    for f in snap.code_files():
+        text = (f.text or "")[:200_000]
+        if OBSERVABILITY.search(text):
+            return True
+        budget -= len(text)
+        if budget <= 0:
+            break
+    return False
 
 
 def findings(prof: dict[str, object]) -> list[RawFinding]:
@@ -188,7 +298,8 @@ def findings(prof: dict[str, object]) -> list[RawFinding]:
             "medium",
             "inv.no-ci",
             "No continuous integration pipeline",
-            "No CI configuration (GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, Jenkins) was found.",
+            "No CI configuration (GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, Jenkins, CodeBuild, Amplify, "
+            "Cloud Build, Bitbucket, Drone, ...) was found.",
             "Add a pipeline that lints, tests and builds on every pull request before merge.",
             "S",
         )
@@ -224,7 +335,7 @@ def findings(prof: dict[str, object]) -> list[RawFinding]:
             "Add a README with setup, configuration, architecture overview and deployment steps.",
             "S",
         )
-    if loc > 200 and not prof["has_lockfile"]:
+    if loc > 200 and not prof["has_lockfile"] and prof.get("needs_lockfile", True):
         add(
             "security",
             "medium",
