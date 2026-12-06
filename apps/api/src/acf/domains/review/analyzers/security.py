@@ -251,6 +251,13 @@ RULES = [
 ]
 SKIP_SECRET_PATHS = re.compile(r"(^|/)(tests?|fixtures?|examples?|docs?)/|\.(example|sample|template)$|\.md$")
 MAX_PER_RULE = 25
+BUILD_TOOLING = re.compile(
+    r"(?i)(^|/)(?:gruntfile|gulpfile|webpack(?:\.[\w-]+)*\.config|rollup\.config|vite\.config|karma\.conf"
+    r"|babel\.config|jest\.config)[\w.-]*\.(?:js|cjs|mjs|ts)$|(^|/)(?:scripts|tools|build)/"
+)
+REQUEST_INPUT = re.compile(
+    r"\b(?:req|request)\.(?:query|body|params|headers|cookies|args|form|GET|POST)\b|\$_(?:GET|POST|REQUEST|COOKIE)"
+)
 
 
 def _ext(path: str) -> str:
@@ -270,6 +277,8 @@ def scan(snap: Snapshot) -> list[RawFinding]:
                 continue
             if rule.secret and SKIP_SECRET_PATHS.search(f.path):
                 continue
+            if rule.id == "sec.eval" and BUILD_TOOLING.search(f.path) and not REQUEST_INPUT.search(f.text):
+                continue  # eval in build scripts runs developer-controlled strings, not user input
             for m in rule.pattern.finditer(f.text):
                 ln = line_of(f.text, m.start())
                 text = "[redacted]" if rule.secret else snippet(f.text, ln)

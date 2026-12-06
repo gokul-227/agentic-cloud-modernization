@@ -66,6 +66,41 @@ def _k8s_runtime_users(files: list) -> tuple[set[str], int]:
     return nonroot, len(images)
 
 
+FROM_RE = re.compile(r"(?mi)^[ \t]*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?")
+ARG_RE = re.compile(r"(?mi)^[ \t]*ARG\s+(\w+)(?:=(\S+))?")
+USER_RE = re.compile(r"(?mi)^[ \t]*USER\s+(\S+)")
+
+
+def _dockerfile_stages(text: str) -> tuple[list[tuple[int, str]], int | None]:
+    """External base images as (offset, resolved image) - build-stage aliases, ``scratch`` and ARG images
+    without a default are skipped, ARG defaults are substituted - and the offset of the final stage's root
+    evidence (its last ``USER root`` or its FROM line), or None when the final stage runs as a non-root user."""
+    args = {m.group(1): m.group(2) for m in ARG_RE.finditer(text) if m.group(2)}
+    stages: dict[str, bool] = {}  # alias -> runs as non-root at the end of that stage
+    froms: list[tuple[int, str]] = []
+    matches = list(FROM_RE.finditer(text))
+    final_root: int | None = None
+    for i, m in enumerate(matches):
+        image, alias = m.group(1), (m.group(2) or "").lower()
+        body = text[m.end() : matches[i + 1].start() if i + 1 < len(matches) else len(text)]
+        nonroot = stages.get(image.lower(), False)
+        root_user_at = None
+        for u in USER_RE.finditer(body):
+            is_root = re.match(r"(?:root|0)(?::|$)", u.group(1)) is not None
+            nonroot = not is_root
+            root_user_at = m.end() + u.start() if is_root else None
+        if alias:
+            stages[alias] = nonroot
+        final_root = None if nonroot else (root_user_at if root_user_at is not None else m.start())
+        if image.lower() in stages or image.lower() == "scratch":
+            continue
+        resolved = re.sub(r"\$\{?(\w+)(?::-([^}]*))?\}?", lambda a: args.get(a.group(1)) or a.group(2) or "\0", image)
+        if "\0" in resolved:
+            continue  # ARG without a default: the actual image is chosen at build time
+        froms.append((m.start(), resolved))
+    return froms, (final_root if matches else None)
+
+
 def scan(snap: Snapshot) -> list[RawFinding]:
     out: list[RawFinding] = []
     groups: dict[str, list[dict[str, object]]] = {}
@@ -83,22 +118,22 @@ def scan(snap: Snapshot) -> list[RawFinding]:
         t = f.text or ""
         base = posixpath.basename(f.path).lower()
         if base.startswith("dockerfile"):
-            if not re.search(r"(?m)^\s*USER\s+(?!root\b)\S+", t):
+            froms, root_at = _dockerfile_stages(t)
+            if root_at is not None:
                 name = posixpath.basename(posixpath.dirname(f.path)).lower()
                 mitigated = _image_matches(name, nonroot_images) or (
                     not name and workloads > 0 and len(nonroot_images) == workloads
                 )
-                hit("iac.docker-root-mitigated" if mitigated else "iac.docker-root", f.path, t, 0)
-            for m in re.finditer(r"(?mi)^\s*FROM\s+(\S+)", t):
-                image = m.group(1)
+                hit("iac.docker-root-mitigated" if mitigated else "iac.docker-root", f.path, t, root_at)
+            for at, image in froms:
                 if ":" not in image.split("/")[-1] or image.endswith(":latest"):
-                    hit("iac.docker-latest", f.path, t, m.start())
+                    hit("iac.docker-latest", f.path, t, at)
                 for rt, last in EOL.items():
                     mm = re.match(rf"(?:.*/)?{rt}:(\d+)(?:\.(\d+))?", image)
                     if mm:
                         ver = tuple(int(x) for x in mm.groups() if x is not None)[: len(last)]
                         if ver <= last:
-                            hit(f"iac.eol-{rt}", f.path, t, m.start())
+                            hit(f"iac.eol-{rt}", f.path, t, at)
             if re.search(r"(?mi)^\s*(ENV|ARG)\s+\w*(PASSWORD|SECRET|TOKEN|API_KEY)\w*[= ]\S+", t):
                 hit(
                     "iac.docker-secret",

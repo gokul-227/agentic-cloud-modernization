@@ -164,7 +164,12 @@ def terraform_profile(snap: Snapshot) -> dict[str, object]:
     }
 
 
-TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(_test|\.test|\.spec|_spec)\.\w+$|(^|/)test_[^/]+\.py$")
+TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|spec)/|(_test|\.test|\.spec|_spec)\.\w+$|(^|/)test_[^/]+\.py$|\.tftest\.hcl$"
+)
+# Infrastructure-as-code only repos: examples/ (planned/applied in CI) act as the module's tests.
+IAC_LANGS = {"Terraform", "Bicep"}
+IAC_EXAMPLE = re.compile(r"(^|/)examples?/.+\.(tf|bicep)$")
 
 
 def _manifests(snap: Snapshot) -> str:
@@ -209,14 +214,17 @@ def profile(snap: Snapshot) -> dict[str, object]:
     )
     clouds = sorted(c for c, pats in CLOUD_MARKERS.items() if any(re.search(p, cloud_text) for p in pats))
     paths = list(snap.files)
+    iac_only = bool(langs) and set(langs) <= IAC_LANGS
     return {
+        "iac_only": iac_only,
         "files": len(snap.files),
         "lines_of_code": loc,
         "languages": dict(langs.most_common(8)),
         "frameworks": frameworks,
         "clouds_detected": clouds,
         "datastores": sorted(k for k, p in DATASTORES.items() if re.search(p, manifests)),
-        "has_tests": any(TEST_PATH.search(p) for p in paths),
+        "has_tests": any(TEST_PATH.search(p) for p in paths)
+        or (iac_only and any(IAC_EXAMPLE.search(p) for p in paths)),
         "test_files": sum(1 for p in paths if TEST_PATH.search(p)),
         "has_ci": has_ci(paths),
         "has_docker": any(posixpath.basename(p).lower().startswith("dockerfile") for p in paths),
@@ -297,7 +305,7 @@ def findings(prof: dict[str, object]) -> list[RawFinding]:
     if loc > 200 and not prof["has_tests"]:
         add(
             "bugs",
-            "high",
+            "low" if prof.get("iac_only") else "medium",
             "inv.no-tests",
             "No automated tests found",
             "No test files or test directories were found, so regressions are only caught in production.",
