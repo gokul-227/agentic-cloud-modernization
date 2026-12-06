@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aiSteps, anyRetryPending, countdown, excludedRows, findingMeta } from "./reviewDetails";
+import { aiSteps, anyRetryPending, countdown, excludedRows, findingMeta, groupFindings } from "./reviewDetails";
 
 describe("findingMeta", () => {
   it("collects CWE/OWASP from flow evidence", () => {
@@ -85,5 +85,42 @@ describe("excludedRows", () => {
       { reason: "minified", count: 2, label: "Minified bundles" },
       { reason: "weird_reason", count: 2, label: "Weird reason" },
     ]);
+  });
+});
+
+describe("groupFindings", () => {
+  it("nests per-package dependency findings under the roll-up, collapsed as children", () => {
+    const fs = [
+      { id: "1", rule_id: "flow.xss" },
+      { id: "2", rule_id: "dep.rollup" },
+      { id: "3", rule_id: "dep.osv" },
+      { id: "4", rule_id: "qa.todos" },
+      { id: "5", rule_id: "dep.osv" },
+    ];
+    const g = groupFindings(fs);
+    expect(g.map((x) => x.finding.id)).toEqual(["1", "2", "4"]);
+    expect(g[1].children.map((c) => c.id)).toEqual(["3", "5"]);
+    expect(g[0].children).toEqual([]);
+  });
+
+  it("keeps dependency findings top level when there is no roll-up", () => {
+    const g = groupFindings([{ id: "3", rule_id: "dep.osv" }]);
+    expect(g).toEqual([{ finding: { id: "3", rule_id: "dep.osv" }, children: [] }]);
+  });
+});
+
+describe("findingMeta AI context and verification", () => {
+  it("exposes merged AI context and needs-verification separately from evidence", () => {
+    const m = findingMeta({
+      rule_id: "sec.private-key",
+      evidence: [
+        { type: "code", path: "k.pem", line: 1 },
+        { type: "ai_context", title: "Private key committed in source", text: "ctx", verified: false },
+        { type: "needs_verification", claimed_severity: "high", reason: "no line" },
+      ],
+    });
+    expect(m.evidenceCount).toBe(1);
+    expect(m.aiContext).toEqual([{ title: "Private key committed in source", text: "ctx", verified: false }]);
+    expect(m.needsVerification).toEqual({ claimedSeverity: "high", reason: "no line" });
   });
 });

@@ -251,7 +251,7 @@ TOPIC_RULES: dict[str, set[str]] = {
     "tests-missing": {"inv.no-tests"},
     "lockfile-missing": {"inv.no-lockfile"},
     "tf-version-constraints": {"iac.tf-no-version-constraints"},
-    "container-root": {"iac.docker-root"},
+    "container-root": {"iac.docker-root", "iac.docker-root-mitigated"},
 }
 _NEG = r"(\bno\b|\bnot\b|missing|lack|without|absen|undefined|unpinned|unconstrained|insufficient)"
 TOPIC_TITLES: dict[str, re.Pattern[str]] = {
@@ -294,6 +294,7 @@ LOCATION_TOPICS: dict[str, str] = {
     "sec.innerhtml": "flow.xss",
     "sec.jwt-none": "flow.jwt-unverified",
     "sec.tls-verify-off": "flow.tls-unverified",
+    "sec.eval": "flow.code-injection",
 }
 _FOUND_IN = re.compile(r" Found in \d+\+? places\.")
 
@@ -327,13 +328,34 @@ def _merge_same_location(findings: list[RawFinding]) -> list[RawFinding]:
     return out
 
 
+ROOT_MITIGATED = "iac.docker-root-mitigated"
+
+
+def _apply_root_mitigation(findings: list[RawFinding]) -> list[RawFinding]:
+    """Where a Dockerfile's root default is mitigated (non-root enforced in Kubernetes), drop the
+    medium "runs as root" evidence for that Dockerfile and AI "runs as root" claims about it."""
+    covered = {e.get("path") for f in findings if f.rule_id == ROOT_MITIGATED for e in f.evidence if e.get("path")}
+    if not covered:
+        return findings
+    out: list[RawFinding] = []
+    for f in findings:
+        if f.rule_id == "iac.docker-root" or (f.origin == "ai" and topic_of(f) == "container-root"):
+            paths = [e for e in f.evidence if e.get("path")]
+            keep = [e for e in f.evidence if e.get("path") not in covered]
+            if paths and not any(e.get("path") for e in keep):
+                continue
+            f.evidence = keep
+        out.append(f)
+    return out
+
+
 def dedup(findings: list[RawFinding], suppress_topics: set[str] | frozenset[str] = frozenset()) -> list[RawFinding]:
     """Keep one finding per canonical topic: the most specific one (deterministic over AI, then most
     located evidence, then highest severity); evidence of the dropped ones is merged into it. Topics in
     ``suppress_topics`` are dropped entirely because the snapshot shows the issue is absent (e.g. Terraform
     version constraints declared in versions.tf). Findings without a topic pass through in order. Pattern
     and flow security findings of the same class at the same file:line collapse into the flow finding."""
-    findings = _merge_same_location(findings)
+    findings = _apply_root_mitigation(_merge_same_location(findings))
     groups: dict[str, list[RawFinding]] = {}
     order: list[RawFinding | str] = []
     for f in findings:
@@ -351,6 +373,14 @@ def dedup(findings: list[RawFinding], suppress_topics: set[str] | frozenset[str]
             result.append(item)
             continue
         members = groups[item]
+        mitigated = [m for m in members if m.rule_id == ROOT_MITIGATED]
+        if mitigated:
+            # Mitigated image-defaults-to-root is a different statement than "runs as root": keep it, and
+            # keep a remaining analyzer "runs as root" finding for Dockerfiles it does not cover.
+            result.extend(mitigated)
+            members = [m for m in members if m.rule_id != ROOT_MITIGATED and m.origin != "ai"]
+            if not members:
+                continue
         best = max(members, key=_specificity)
         seen = {(e.get("type"), e.get("path"), e.get("line"), e.get("id")) for e in best.evidence}
         for other in members:

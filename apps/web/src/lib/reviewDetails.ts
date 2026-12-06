@@ -14,6 +14,10 @@ export type FindingMeta = {
   advisories: { id: string; url?: string }[];
   /** Evidence items on the finding (evidence of duplicate findings is merged into the kept one). */
   evidenceCount: number;
+  /** AI findings folded into this one as duplicates (their text is extra context). */
+  aiContext: { title: string; text: string; verified: boolean }[];
+  /** AI claim without a cited line that shows it: downgraded to info, not scored. */
+  needsVerification: { claimedSeverity?: string; reason?: string } | null;
 };
 
 export function findingMeta(f: Pick<Finding, "rule_id" | "evidence">): FindingMeta {
@@ -25,8 +29,29 @@ export function findingMeta(f: Pick<Finding, "rule_id" | "evidence">): FindingMe
     isFlow: f.rule_id.startsWith("flow."),
     manifests: isDep ? uniq(ev.filter((e) => e.type === "code").map((e) => e.path)) : [],
     advisories: isDep ? ev.filter((e) => e.type === "advisory" && e.id).map((e) => ({ id: e.id!, url: e.url })) : [],
-    evidenceCount: ev.length,
+    evidenceCount: ev.filter((e) => e.type !== "ai_context" && e.type !== "needs_verification").length,
+    aiContext: ev
+      .filter((e) => e.type === "ai_context")
+      .map((e) => ({ title: e.title ?? "", text: e.text ?? "", verified: e.verified !== false })),
+    needsVerification: (() => {
+      const nv = ev.find((e) => e.type === "needs_verification");
+      return nv ? { claimedSeverity: nv.claimed_severity, reason: nv.reason } : null;
+    })(),
   };
+}
+
+export const DEP_ROLLUP = "dep.rollup";
+
+export type FindingGroup<F> = { finding: F; children: F[] };
+
+/** Nest per-package dependency findings (dep.*) under the "Vulnerable dependencies" roll-up when it is
+ * in the list; everything else (and dep.* findings without a roll-up) stays top level, in order. */
+export function groupFindings<F extends Pick<Finding, "rule_id">>(findings: F[]): FindingGroup<F>[] {
+  const rollup = findings.find((f) => f.rule_id === DEP_ROLLUP);
+  const isChild = (f: F) => !!rollup && f.rule_id.startsWith("dep.") && f.rule_id !== DEP_ROLLUP;
+  return findings
+    .filter((f) => !isChild(f))
+    .map((f) => ({ finding: f, children: f === rollup ? findings.filter(isChild) : [] }));
 }
 
 export type StepState = "done" | "pending" | "failed" | "unavailable";

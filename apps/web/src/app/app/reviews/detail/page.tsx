@@ -27,7 +27,7 @@ import {
 import { architectureView } from "@/lib/architecture";
 import { cloudView } from "@/lib/cloudOptions";
 import { pullRequestOf, visibleAreas } from "@/lib/github";
-import { anyRetryPending, findingMeta } from "@/lib/reviewDetails";
+import { anyRetryPending, findingMeta, groupFindings } from "@/lib/reviewDetails";
 
 const SEV_TONE = { critical: "red", high: "red", medium: "amber", low: "slate", info: "brand" } as const;
 
@@ -35,7 +35,19 @@ function scoreColor(v: number) {
   return v >= 80 ? "text-emerald-600" : v >= 50 ? "text-amber-600" : "text-red-600";
 }
 
-function FindingCard({ f, trackers, tickets }: { f: Finding; trackers: Integration[]; tickets: FindingTicket[] }) {
+function FindingCard({
+  f,
+  trackers,
+  tickets,
+  subFindings = [],
+  allTickets = [],
+}: {
+  f: Finding;
+  trackers: Integration[];
+  tickets: FindingTicket[];
+  subFindings?: Finding[];
+  allTickets?: FindingTicket[];
+}) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
@@ -55,12 +67,43 @@ function FindingCard({ f, trackers, tickets }: { f: Finding; trackers: Integrati
         {meta.cwe.map((c) => <Badge key={c} tone="slate">{c}</Badge>)}
         {meta.evidenceCount > 1 && <span className="text-xs text-slate-500" title="Evidence merged from duplicate findings and locations">{meta.evidenceCount} evidence</span>}
         {f.origin === "ai" && <Badge tone="brand">AI · {Math.round(f.confidence * 100)}%</Badge>}
+        {meta.needsVerification && <Badge tone="amber">needs verification</Badge>}
+        {meta.aiContext.length > 0 && <span className="text-xs text-slate-500" title="AI findings merged into this one as duplicates">+AI context</span>}
         {f.status !== "open" && <Badge tone={f.status === "dismissed" ? "slate" : "green"}>{f.status}</Badge>}
         {tickets.length > 0 && <Badge tone="brand">{tickets.map((t) => t.external_key).join(", ")}</Badge>}
       </button>
       {open && (
         <div className="mt-3 space-y-3 text-sm">
           <p className="text-slate-700 dark:text-slate-300">{f.description}</p>
+          {meta.needsVerification && (
+            <p className="text-xs text-amber-700 dark:text-amber-300">
+              Not counted in the score: {meta.needsVerification.reason ?? "no cited line shows this issue."}
+              {meta.needsVerification.claimedSeverity && ` The AI rated it ${meta.needsVerification.claimedSeverity}.`}
+            </p>
+          )}
+          {meta.aiContext.length > 0 && (
+            <details>
+              <summary className="cursor-pointer text-sm font-medium">AI review also noted ({meta.aiContext.length})</summary>
+              <ul className="mt-1 space-y-1 pl-4 text-xs text-slate-600 dark:text-slate-400">
+                {meta.aiContext.map((c, i) => (
+                  <li key={i}>
+                    <span className="font-medium">{c.title}</span>
+                    {!c.verified && <span className="text-amber-600"> (location not verified)</span>}: {c.text}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {subFindings.length > 0 && (
+            <details aria-label="Packages">
+              <summary className="cursor-pointer text-sm font-medium">{subFindings.length} vulnerable package{subFindings.length === 1 ? "" : "s"}</summary>
+              <ul className="mt-2 space-y-2">
+                {subFindings.map((c) => (
+                  <FindingCard key={c.id} f={c} trackers={trackers} tickets={allTickets.filter((t) => t.finding_id === c.id)} />
+                ))}
+              </ul>
+            </details>
+          )}
           {(meta.cwe.length > 0 || meta.owasp.length > 0) && (
             <div className="flex flex-wrap items-center gap-1" aria-label="Classification">
               {meta.cwe.map((c) => (
@@ -279,6 +322,24 @@ function Report() {
             </Card>
           )}
 
+          {!!r.profile.suggestions?.length && (
+            <Card title={`Suggestions (${r.profile.suggestions.length})`}>
+              <p className="mb-2 text-xs text-slate-500">Feature ideas from the AI review. They are not findings and do not affect the score.</p>
+              <ul className="space-y-2 text-sm">
+                {r.profile.suggestions.map((sg, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <Badge tone={sg.kind === "new" ? "brand" : "slate"}>{sg.kind === "new" ? "new" : "enhance"}</Badge>
+                    <div className="flex-1">
+                      <span className="font-medium">{sg.title}</span>
+                      {sg.effort && <span className="ml-2 text-xs text-slate-500">Effort {sg.effort}</span>}
+                      {sg.why && <p className="text-slate-600 dark:text-slate-400">{sg.why}</p>}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+
           <Card
             title={`Findings (${shown.length})`}
             actions={
@@ -298,8 +359,15 @@ function Report() {
             }
           >
             {findings.isLoading ? <Loading /> : !shown.length ? <Empty title="No findings match" /> : (
-              <ul className="space-y-2">{shown.map((f) => (
-                <FindingCard key={f.id} f={f} trackers={trackers} tickets={(tickets.data ?? []).filter((t) => t.finding_id === f.id)} />
+              <ul className="space-y-2">{groupFindings(shown).map(({ finding: f, children }) => (
+                <FindingCard
+                  key={f.id}
+                  f={f}
+                  trackers={trackers}
+                  tickets={(tickets.data ?? []).filter((t) => t.finding_id === f.id)}
+                  subFindings={children}
+                  allTickets={tickets.data ?? []}
+                />
               ))}</ul>
             )}
             <ErrorNotice error={findings.error} />
