@@ -44,3 +44,35 @@ From `ARCHITECTURE_REVIEW.md` §20. None conflicts with D-1…D-9.
 
 ## D-11 Product name, domain and bot identity — Pending owner
 The owner has not chosen the final product name or bought a domain (2026-12-06). Impact: GitHub App and Slack app registration, public webhook URL, and deployment hostname wait for this. Mitigation: brand name, public URLs and app slug are configuration (`ACF_BRAND_NAME`, `ACF_PUBLIC_BASE_URL`, `ACF_PUBLIC_API_URL`, `ACF_GITHUB_APP_SLUG`), so renaming needs no code change. Connectors are built and tested against documented APIs meanwhile and marked unverified.
+
+## D-12 Jira: one connection per site, issue-type picker — Decided 2026-12-06
+Context: one Atlassian consent can grant several sites. Decision: one Integration per Jira site (`external_id` = cloudid), sharing one refreshable grant (`config.grant_id`, refresh locks all rows of the grant). Customers pick the Jira issue type when creating a ticket (default `Task`, else `Bug`, else the project's first type; sub-tasks excluded). Consequences: see `docs/integrations/tickets.md`.
+
+## D-13 Jira: needs_reconnect and skipped-site warning — Decided 2026-12-06
+A previously connected site missing from a new consent is marked `needs_reconnect` (ticket creation returns 409 `needs_reconnect`; the Integrations page shows a Reconnect badge and button); granting it again restores it. Sites already owned by another organization are skipped and reported with a warning banner listing only the customer's own site names; the other organization is never revealed.
+
+## D-14 Slack account linking — Decided 2026-12-06
+- Every Slack user must link their Slack account to their platform account; unlinked users can only run `help` and `link`. Linked commands run with the user's own permissions.
+- Listing all links of a workspace needs `integration:manage`; users see and remove their own link.
+- Re-linking a Slack user from another account moves the Slack identity to the new account (audit records `previous_user_id`).
+- Links are deleted when a member is removed (`reason: member_removed`) and when a member leaves on their own (`reason: member_left`).
+
+## D-15 AWS scan regions — Decided 2026-12-06
+The AWS scanner scans all enabled regions by default (`region_mode: all_enabled`); a connection created with explicit regions scans only those (`allowlist`). Legacy connections without a mode scan all enabled regions.
+
+## D-16 Background AI retries — Decided 2026-12-06
+No long inline waits on rate-limited AI calls. The review completes as partial and a background retry runs after 2, 5 and 10 minutes (later extended to every AI call of a review); pending retries are resumed when the API starts. The report shows the pending state and refreshes itself.
+
+## D-17 Demo authentication — Decided 2026-12-06
+The VM demo runs with `ACF_AUTH_MODE=demo`: passcode sign-in with a shared passcode held in Infisical. Production stays on WorkOS (D-1).
+
+## D-18 Review report wording and strategies — Decided 2026-12-06
+- Cloud options use the heading "Our recommendation"; when the customer prefers a different cloud the report says "You prefer X; here is why we suggest Y".
+- The architecture table shows both the deterministic default migration strategy and the AI-suggested strategy per component.
+- Self-hosted data services in Docker Compose get a lower severity when the repository has other deployment configuration (Kubernetes, Helm, IaC), since Compose is then usually local development only.
+
+## D-19 Product focus — Decided 2026-12-06
+The primary product is analysing the customer's code and product (architecture, security, quality, migration to cloud). Scanning live cloud accounts is a secondary capability.
+
+## D-20 Never keep work only locally — Decided 2026-12-06
+All work is committed and pushed to the remote (feature branches, then main) as it is done; nothing stays only on a local machine.
