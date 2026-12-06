@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import re
+import logging
+import time
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-import httpx
 from fastapi import APIRouter, File, Form, Query, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text, update
 
 from acf.api.common import Page, paginate
-from acf.api.deps import OrgDep, SettingsDep
+from acf.api.deps import OrgDep, SettingsDep, _bind
+from acf.db import sessionmaker
 from acf.domains.audit.service import record
-from acf.domains.review import engine
+from acf.domains.review import engine, fetch
 from acf.domains.review.analyzers.base import ArchiveError, load_zip
 from acf.domains.review.gateway import providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
@@ -25,8 +26,8 @@ from acf.domains.workspace.models import Project
 from acf.errors import NotFound, ProblemError
 from acf.rbac import P
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["reviews"])
-GITHUB_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/tree/([\w./-]+))?/?$")
 
 
 class SourceOut(BaseModel):
@@ -38,6 +39,7 @@ class SourceOut(BaseModel):
     origin_url: str | None
     size_bytes: int
     stats: dict[str, object]
+    status: Literal["pending", "ready", "failed"] = "ready"
     created_at: datetime
 
 
@@ -87,7 +89,7 @@ async def _store_archive(
         ip_address=ctx.ip,
     )
     await ctx.session.refresh(src)
-    return SourceOut.model_validate(src)
+    return _source_out(src)
 
 
 class RequirementsIn(BaseModel):
@@ -123,7 +125,7 @@ async def add_requirements(project_id: uuid.UUID, body: RequirementsIn, ctx: Org
         ip_address=ctx.ip,
     )
     await ctx.session.refresh(src)
-    return SourceOut.model_validate(src)
+    return _source_out(src)
 
 
 @router.post("/projects/{project_id}/sources/archive", status_code=201, response_model=SourceOut)
@@ -146,41 +148,149 @@ class GitIn(BaseModel):
     url: str = Field(max_length=500)
 
 
-@router.post("/projects/{project_id}/sources/git", status_code=201, response_model=SourceOut)
+_import_tasks: set[asyncio.Task[None]] = set()
+IMPORT_POLL_SECONDS = 1.0
+PENDING_STALE = timedelta(seconds=fetch.DEADLINE_SECONDS * 3)
+
+
+def _status(src: ProductSource) -> str:
+    return str((src.stats or {}).get("status", "ready"))
+
+
+def _source_out(src: ProductSource) -> SourceOut:
+    out = SourceOut.model_validate(src)
+    out.status = _status(src)
+    return out
+
+
+async def _system_session(org_id: uuid.UUID):
+    s = sessionmaker()()
+    await s.begin()
+    await _bind(s, org=org_id, user=None, principal="system:source-import")
+    return s
+
+
+async def _finish_import(org_id: uuid.UUID, source_id: uuid.UUID, stats: dict, **values: object) -> None:
+    async with await _system_session(org_id) as s:
+        await s.execute(update(ProductSource).where(ProductSource.id == source_id).values(stats=stats, **values))
+        await s.commit()
+
+
+async def run_git_import(settings, org_id: uuid.UUID, source_id: uuid.UUID, ref: fetch.RepoRef) -> None:
+    """Background: fetch the snapshot, store the blob, flip the source to ready (or failed)."""
+    for _ in range(50):  # the row becomes visible once the request transaction commits
+        async with await _system_session(org_id) as s:
+            if (await s.execute(select(ProductSource.id).where(ProductSource.id == source_id))).scalar():
+                break
+        await asyncio.sleep(0.2)
+    else:
+        return
+    started = time.monotonic()
+    try:
+        data, method = await fetch.fetch_snapshot(ref, settings.max_upload_bytes)
+        snap = await asyncio.to_thread(load_zip, data)
+        if not snap.files:
+            raise fetch.FetchError(422, "invalid_archive", "The repository contains no readable files")
+    except (fetch.FetchError, ArchiveError) as exc:
+        code = exc.code if isinstance(exc, fetch.FetchError) else "invalid_archive"
+        await _finish_import(org_id, source_id, {"status": "failed", "error": str(exc)[:300], "error_code": code})
+        return
+    except Exception:
+        log.exception("git import %s failed", source_id)
+        await _finish_import(org_id, source_id, {"status": "failed", "error": "Import failed unexpectedly"})
+        return
+    key = f"sources/{uuid.uuid4()}.zip"
+    path = engine.blob_path(settings, org_id, key)
+    await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(path.write_bytes, data)
+    stats = {
+        "status": "ready",
+        "files": len(snap.files),
+        "skipped": snap.skipped,
+        "method": method,
+        "fetch_seconds": round(time.monotonic() - started, 2),
+    }
+    async with await _system_session(org_id) as s:
+        res = await s.execute(
+            update(ProductSource)
+            .where(ProductSource.id == source_id)
+            .values(storage_key=key, sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data), stats=stats)
+        )
+        await s.commit()
+    if not res.rowcount:  # deleted while importing
+        await asyncio.to_thread(path.unlink, missing_ok=True)
+
+
+async def _schedule_when_ready(org_id: uuid.UUID, review_id: uuid.UUID, source_ids: list[uuid.UUID]) -> None:
+    """Start a review once its pending Git imports are ready; fail it if any import fails."""
+    deadline = time.monotonic() + PENDING_STALE.total_seconds()
+    while time.monotonic() < deadline:
+        await asyncio.sleep(IMPORT_POLL_SECONDS)  # also lets the request transaction commit first
+        async with await _system_session(org_id) as s:
+            rows = (await s.execute(select(ProductSource).where(ProductSource.id.in_(source_ids)))).scalars().all()
+        states = {_status(r) for r in rows}
+        if "failed" in states:
+            error = "; ".join(f"{r.name}: {(r.stats or {}).get('error', 'import failed')}" for r in rows)
+            await _fail_review(org_id, review_id, f"Source import failed ({error})"[:500])
+            return
+        if "pending" not in states:
+            engine.schedule(org_id, review_id)
+            return
+    await _fail_review(org_id, review_id, "Source import did not finish in time")
+
+
+async def _fail_review(org_id: uuid.UUID, review_id: uuid.UUID, error: str) -> None:
+    async with await _system_session(org_id) as s:
+        await s.execute(
+            update(Review).where(Review.id == review_id).values(status="failed", error=error, finished_at=func.now())
+        )
+        await s.commit()
+
+
+def _spawn(coro) -> None:
+    task = asyncio.get_running_loop().create_task(coro)
+    _import_tasks.add(task)
+    task.add_done_callback(_import_tasks.discard)
+
+
+@router.post("/projects/{project_id}/sources/git", status_code=202, response_model=SourceOut)
 async def import_git(project_id: uuid.UUID, body: GitIn, ctx: OrgDep, settings: SettingsDep) -> SourceOut:
-    """Snapshot a public GitHub repository (private repositories arrive with the GitHub App)."""
+    """Snapshot a public GitHub, GitLab or Bitbucket repository in the background.
+
+    Returns 202 with ``status: "pending"``; poll ``GET /projects/{id}/sources`` until ``ready`` or ``failed``.
+    A review started meanwhile waits for pending sources. Private repositories use the GitHub App."""
     p = await _project(ctx, project_id)
     await ctx.require_scoped(P.REPO_ANALYZE, workspace_id=p.workspace_id, project_id=p.id)
-    m = GITHUB_URL.match(body.url.strip())
-    if not m:
-        raise ProblemError(422, "unsupported_url", "Use a public GitHub URL like https://github.com/owner/repo")
-    owner, repo, ref = m.groups()
-    url = f"https://api.github.com/repos/{owner}/{repo}/zipball" + (f"/{ref}" if ref else "")
-    buf = bytearray()
-    try:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True, max_redirects=3) as client:
-            async with client.stream("GET", url, headers={"Accept": "application/vnd.github+json"}) as r:
-                if r.status_code == 404:
-                    raise ProblemError(404, "repository_not_found", "Repository not found or not public")
-                if r.status_code >= 400:
-                    raise ProblemError(502, "git_fetch_failed", f"GitHub returned {r.status_code}")
-                if r.url.host not in ("codeload.github.com", "api.github.com"):
-                    raise ProblemError(502, "git_fetch_failed", "Unexpected redirect")
-                async for chunk in r.aiter_bytes():
-                    buf += chunk
-                    if len(buf) > settings.max_upload_bytes:
-                        raise ProblemError(413, "too_large", "Repository snapshot exceeds the size limit")
-    except httpx.HTTPError as exc:
-        raise ProblemError(502, "git_fetch_failed", "Could not download the repository") from exc
-    return await _store_archive(
-        ctx,
-        settings,
-        p,
-        f"{owner}/{repo}" + (f"@{ref}" if ref else ""),
-        bytes(buf),
-        f"https://github.com/{owner}/{repo}",
-        "git",
+    ref = fetch.parse_url(body.url)
+    if ref is None:
+        raise ProblemError(
+            422, "unsupported_url", "Use a public GitHub, GitLab or Bitbucket URL like https://github.com/owner/repo"
+        )
+    src = ProductSource(
+        organization_id=ctx.org_id,
+        project_id=p.id,
+        kind="git",
+        name=ref.name[:300],
+        origin_url=ref.origin,
+        size_bytes=0,
+        stats={"status": "pending"},
+        created_by=ctx.identity.user_id,
     )
+    ctx.session.add(src)
+    await ctx.session.flush()
+    await record(
+        ctx.session,
+        org_id=ctx.org_id,
+        actor=ctx.actor,
+        action="source.added",
+        resource_type="product_source",
+        resource_id=src.id,
+        details={"kind": "git", "name": src.name, "origin": ref.origin},
+        ip_address=ctx.ip,
+    )
+    await ctx.session.refresh(src)
+    _spawn(run_git_import(settings, ctx.org_id, src.id, ref))
+    return _source_out(src)
 
 
 @router.get("/projects/{project_id}/sources", response_model=list[SourceOut])
@@ -192,7 +302,12 @@ async def list_sources(project_id: uuid.UUID, ctx: OrgDep) -> list[SourceOut]:
             select(ProductSource).where(ProductSource.project_id == p.id).order_by(ProductSource.created_at.desc())
         )
     ).scalars()
-    return [SourceOut.model_validate(s) for s in rows]
+    out = []
+    for src in rows:
+        if _status(src) == "pending" and src.created_at < datetime.now(UTC) - PENDING_STALE:
+            src.stats = {"status": "failed", "error": "Import was interrupted; add the repository again"}
+        out.append(_source_out(src))
+    return out
 
 
 @router.delete("/sources/{source_id}", status_code=204)
@@ -247,10 +362,16 @@ class ReviewOut(BaseModel):
 async def start_review(project_id: uuid.UUID, body: ReviewIn, ctx: OrgDep) -> ReviewOut:
     p = await _project(ctx, project_id)
     await ctx.require_scoped(P.REPO_ANALYZE, workspace_id=p.workspace_id, project_id=p.id)
-    stmt = select(ProductSource.id).where(ProductSource.project_id == p.id)
+    stmt = select(ProductSource).where(ProductSource.project_id == p.id)
     if body.source_ids:
         stmt = stmt.where(ProductSource.id.in_(body.source_ids))
-    ids = [str(i) for i in (await ctx.session.execute(stmt)).scalars()]
+    chosen = list((await ctx.session.execute(stmt)).scalars())
+    failed = [s.name for s in chosen if _status(s) == "failed"]
+    if failed and body.source_ids:
+        raise ProblemError(422, "source_failed", f"Source import failed: {', '.join(failed)[:200]}")
+    chosen = [s for s in chosen if _status(s) != "failed"]
+    ids = [str(s.id) for s in chosen]
+    pending = [s.id for s in chosen if _status(s) == "pending"]
     has_cloud = isinstance((p.settings or {}).get("cloud"), dict)
     if not ids and not has_cloud:
         raise ProblemError(
@@ -288,7 +409,10 @@ async def start_review(project_id: uuid.UUID, body: ReviewIn, ctx: OrgDep) -> Re
         ip_address=ctx.ip,
     )
     await ctx.session.refresh(rv)
-    engine.schedule(ctx.org_id, rv.id)  # waits until this transaction has committed
+    if pending:
+        _spawn(_schedule_when_ready(ctx.org_id, rv.id, pending))
+    else:
+        engine.schedule(ctx.org_id, rv.id)  # waits until this transaction has committed
     return ReviewOut.model_validate(rv)
 
 
