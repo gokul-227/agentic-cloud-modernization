@@ -225,6 +225,57 @@ COMPONENT_SERVICES: dict[str, dict[str, str]] = {
         "gcp": "Cloud SQL",
     },
 }
+# Cross-cloud equivalents for IaC resources (key = arch_iac equivalence). The source cloud's own
+# service is shown as "current: <service>"; the other two clouds get the equivalent.
+IAC_EQUIVALENTS: dict[str, dict[str, str]] = {
+    "function": {"aws": "AWS Lambda", "azure": "Azure Functions", "gcp": "Cloud Run functions"},
+    "container": {"aws": "Amazon ECS on AWS Fargate", "azure": "Azure Container Apps", "gcp": "Cloud Run"},
+    "kubernetes": {
+        "aws": "Amazon EKS",
+        "azure": "Azure Kubernetes Service (AKS)",
+        "gcp": "Google Kubernetes Engine (GKE)",
+    },
+    "vm": {"aws": "Amazon EC2", "azure": "Azure Virtual Machines", "gcp": "Compute Engine"},
+    "appservice": {
+        "aws": "AWS App Runner / Elastic Beanstalk",
+        "azure": "Azure App Service",
+        "gcp": "App Engine / Cloud Run",
+    },
+    "sql": {"aws": "Amazon RDS / Aurora", "azure": "Azure SQL / Azure Database Flexible Server", "gcp": "Cloud SQL"},
+    "nosql": {"aws": "Amazon DynamoDB", "azure": "Azure Cosmos DB", "gcp": "Firestore / Bigtable"},
+    "cache": {"aws": "Amazon ElastiCache", "azure": "Azure Cache for Redis", "gcp": "Memorystore"},
+    "queue": {"aws": "Amazon SQS", "azure": "Azure Service Bus queues", "gcp": "Pub/Sub"},
+    "topic": {"aws": "Amazon SNS", "azure": "Azure Service Bus topics / Event Grid", "gcp": "Pub/Sub topics"},
+    "stream": {"aws": "Amazon Kinesis Data Streams", "azure": "Azure Event Hubs", "gcp": "Pub/Sub (or Managed Kafka)"},
+    "storage": {"aws": "Amazon S3", "azure": "Azure Blob Storage", "gcp": "Cloud Storage"},
+    "cdn": {"aws": "Amazon CloudFront", "azure": "Azure Front Door", "gcp": "Cloud CDN"},
+    "lb": {
+        "aws": "Application Load Balancer",
+        "azure": "Azure Application Gateway / Load Balancer",
+        "gcp": "Cloud Load Balancing",
+    },
+    "apigw": {"aws": "Amazon API Gateway", "azure": "Azure API Management", "gcp": "API Gateway"},
+    "dns": {"aws": "Amazon Route 53", "azure": "Azure DNS", "gcp": "Cloud DNS"},
+    "secrets": {"aws": "AWS Secrets Manager", "azure": "Azure Key Vault", "gcp": "Secret Manager"},
+    "iam": {"aws": "AWS IAM role", "azure": "Managed identity + Azure RBAC", "gcp": "IAM service account"},
+    "scheduler": {
+        "aws": "Amazon EventBridge Scheduler",
+        "azure": "Logic Apps / Functions timer trigger",
+        "gcp": "Cloud Scheduler",
+    },
+}
+
+
+def iac_service(node: dict, cloud: str) -> str | None:
+    """Equivalent of an IaC-declared resource on ``cloud``; ``current: <service>`` on its own cloud."""
+    eq = IAC_EQUIVALENTS.get(str(node.get("equivalence") or ""))
+    if not eq or node.get("provider") not in CLOUDS:
+        return None
+    if node["provider"] == cloud:
+        return f"current: {node.get('tech') or eq[cloud]}"
+    return eq[cloud]
+
+
 # Deterministic default strategy per kind; the AI narrative may refine it per component.
 DEFAULT_STRATEGY = {
     "service": "replatform",
@@ -239,11 +290,18 @@ DEFAULT_STRATEGY = {
     "storage": "replatform",
     "ingress": "replatform",
     "external": "retain",
+    "cdn": "replatform",
+    "dns": "replatform",
+    "secrets": "replatform",
+    "iam": "refactor",
 }
 
 
 def component_service(node: dict, cloud: str, kubernetes: bool = False) -> str:
     kind, tech = str(node.get("kind")), str(node.get("tech"))
+    iac = iac_service(node, cloud)
+    if iac:
+        return iac
     if kind == "external":
         return f"Keep {node.get('name')} (SaaS); store its credentials in {SERVICES['secrets'][1][cloud]}"
     if tech in COMPONENT_SERVICES:
@@ -275,6 +333,9 @@ SHAPES = {
     "ingress": ('(["', '"])'),
     "function": ('[["', '"]]'),
     "cron": ('[/"', '"/]'),
+    "secrets": ('[("', '")]'),
+    "cdn": ('(["', '"])'),
+    "dns": ('(["', '"])'),
 }
 
 

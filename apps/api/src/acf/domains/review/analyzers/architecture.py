@@ -24,6 +24,7 @@ from typing import Any
 
 import yaml
 
+from acf.domains.review.analyzers import arch_iac
 from acf.domains.review.analyzers.base import RawFinding, Snapshot
 
 MAX_NODES = 40
@@ -714,6 +715,7 @@ def extract(snap: Snapshot) -> dict[str, Any]:
 
     arch_helm.extract_into(g, snap, env_refs)
     _serverless(g, snap)
+    arch_iac.merge(g, snap)  # Terraform / CloudFormation / Bicep / ARM / Pulumi resources
     _procfile(g, snap)
     _workspaces(g, snap)
     _dockerfiles(g, snap)
