@@ -184,3 +184,65 @@ async def test_rate_limited_cloud_options_retry_in_background(client, make_user,
         "azure",
         "gcp",
     }
+
+
+async def test_pending_cloud_retry_resumes_on_startup(client, make_user, monkeypatch):
+    """A restart drops the in-memory retry task; startup finds pending retries and resumes them with the
+    remaining attempts, rebuilding the prompt from persisted data under the review's own org."""
+    import asyncio
+    import uuid
+
+    from acf.domains.review import engine
+    from tests.test_reviews_api import setup_project, wait_review
+
+    state: dict = {"cloud_calls": 0, "digests": []}
+
+    async def fake(settings, system, user, *, max_tokens=6000):
+        if "THREE" not in system:
+            return FIRST, "groq:test"
+        state["cloud_calls"] += 1
+        state["digests"].append(user)
+        if state["cloud_calls"] == 1:
+            raise NoModelAvailable("groq: HTTP 429 rate_limit_exceeded")
+        return GOOD, "groq:test"
+
+    async def lost(*args, **kwargs):  # simulates the process dying before the retry runs
+        return None
+
+    monkeypatch.setattr(ai, "complete_json", fake)
+    monkeypatch.setattr(engine, "providers", lambda s: ["groq"])
+    monkeypatch.setattr(ai, "CLOUD_RETRY_DELAYS", (0.1, 0.1, 0.1))
+    real_retry = engine.retry_cloud_options
+    monkeypatch.setattr(engine, "retry_cloud_options", lost)
+    u = await make_user("aicresume")
+    pid = await setup_project(u)
+    src = await client.post(
+        f"/api/v1/projects/{pid}/sources/requirements",
+        headers=u.h(),
+        json={"name": "Spec", "content": "Users can sign up, log in and buy products from the shop."},
+    )
+    assert src.status_code == 201, src.text
+    rv = (await client.post(f"/api/v1/projects/{pid}/reviews", json={}, headers=u.h())).json()
+    rv = await wait_review(u, rv["id"])
+    assert rv["coverage"]["ai"]["cloud_retry"]["pending"] is True
+    review_id, org_id = uuid.UUID(rv["id"]), uuid.UUID(u.org)
+    # One attempt was already made before the restart: only the remaining ones may run.
+    await engine._update_cloud_retry(org_id, review_id, {"pending": True, "attempts": 1, "max_attempts": 3})
+
+    monkeypatch.setattr(engine, "retry_cloud_options", real_retry)
+    assert await engine.resume_cloud_retries() >= 1
+    for _ in range(60):
+        await asyncio.sleep(0.1)
+        rv = (await client.get(f"/api/v1/reviews/{rv['id']}", headers=u.h())).json()
+        if not rv["coverage"]["ai"]["cloud_retry"]["pending"]:
+            break
+    retry = rv["coverage"]["ai"]["cloud_retry"]
+    assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
+    assert rv["profile"]["ai"]["recommended_cloud"] == "gcp"
+    assert state["digests"][0] == state["digests"][-1]  # the rebuilt prompt matches the original
+
+    # Exhausted retries are settled rather than left pending forever.
+    await engine._update_cloud_retry(org_id, review_id, {"pending": True, "attempts": 3, "max_attempts": 3})
+    await engine.resume_cloud_retries()
+    rv = (await client.get(f"/api/v1/reviews/{rv['id']}", headers=u.h())).json()
+    assert rv["coverage"]["ai"]["cloud_retry"]["pending"] is False

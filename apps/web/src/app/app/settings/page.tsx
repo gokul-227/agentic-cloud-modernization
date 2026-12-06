@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Button, Card, ErrorNotice, Field, Input, Loading, PageHeader } from "@/components/ui";
 import { api, session, type Org } from "@/lib/api";
+import { leaveErrorMessage, leaveOrganization } from "@/lib/membership";
 
 export default function Settings() {
   const org = useQuery({ queryKey: ["org"], queryFn: () => api<Org>("/api/v1/organizations/current") });
@@ -27,6 +28,14 @@ function SettingsForm({ org: current }: { org: Org }) {
     mutationFn: () => api("/api/v1/organizations/current", { method: "DELETE" }),
     onSuccess: () => {
       session.setOrg(null);
+      qc.clear();
+      router.replace("/select/");
+    },
+  });
+
+  const leave = useMutation({
+    mutationFn: leaveOrganization,
+    onSuccess: () => {
       qc.clear();
       router.replace("/select/");
     },
@@ -55,6 +64,27 @@ function SettingsForm({ org: current }: { org: Org }) {
               Save
             </Button>
           </form>
+        </Card>
+        <Card title="Leave organization">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            You lose access to {current.name} immediately. An owner can invite you again. The last owner cannot leave.
+          </p>
+          <div className="mt-4">
+            <Button
+              variant="danger"
+              loading={leave.isPending}
+              onClick={() => {
+                if (window.confirm(`Leave ${current.name}? You will lose access to it immediately.`)) leave.mutate();
+              }}
+            >
+              Leave organization
+            </Button>
+          </div>
+          {leave.error ? (
+            <p role="alert" className="mt-3 text-sm text-red-600 dark:text-red-400">
+              {leaveErrorMessage(leave.error)}
+            </p>
+          ) : null}
         </Card>
         <Card title="Delete organization">
           <p className="text-sm text-slate-600 dark:text-slate-400">

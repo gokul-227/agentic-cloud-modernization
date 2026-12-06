@@ -40,6 +40,14 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:  # resume rate-limited cloud-options retries that a restart interrupted
+            from acf.domains.review.engine import resume_cloud_retries
+
+            resumed = await resume_cloud_retries()
+            if resumed:
+                log.info("resumed %d cloud options retries", resumed)
+        except Exception:
+            log.exception("could not resume cloud options retries")
         yield
         await limiter.close()
         await dispose_engine()

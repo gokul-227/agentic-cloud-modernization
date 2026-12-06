@@ -245,6 +245,37 @@ def test_scanner_allowlist_scans_only_configured_regions(aws_env):
     assert all_stats["region_mode"] == "all_enabled" and len(all_stats["regions"]) > 2
 
 
+async def test_legacy_aws_connection_without_region_mode_scans_all_enabled(client, make_user, aws_env, monkeypatch):
+    """Connections created before region_mode existed keep scanning every enabled region (owner decision)."""
+    import uuid
+
+    from sqlalchemy import select
+
+    from acf.api.deps import _bind
+    from acf.db import sessionmaker
+    from acf.domains.integrations import cloud
+    from acf.domains.integrations.models import Integration
+
+    u = await make_user("awsleg")
+    await u.create_org()
+    body, _ = await _connect_aws(client, u)
+    iid, org = uuid.UUID(body["integration"]["id"]), uuid.UUID(u.org)
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org, user=None, principal="system:test")
+        row = (await s.execute(select(Integration).where(Integration.id == iid))).scalar_one()
+        row.config = {"account_id": ACCOUNT, "role_arn": _role(), "regions": ["eu-west-1"]}  # legacy: no region_mode
+        row.status = "active"
+    seen: dict = {}
+
+    def fake_scan(role_arn, external_id, regions, *, allowlist=False):
+        seen.update(regions=regions, allowlist=allowlist)
+        return [], {"region_mode": "allowlist" if allowlist else "all_enabled"}
+
+    monkeypatch.setattr(aws, "scan", fake_scan)
+    _, stats = await cloud.scan_for_review(get_settings(), org, iid)
+    assert seen == {"regions": ["eu-west-1"], "allowlist": False} and stats["region_mode"] == "all_enabled"
+
+
 async def test_aws_connect_records_region_mode(client, make_user, aws_env):
     u = await make_user("awsr")
     await u.create_org()

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select, update
+from sqlalchemy import text as sql_text
 
 from acf.api.deps import _bind
 from acf.config import Settings, get_settings
@@ -263,12 +264,17 @@ async def _update_cloud_retry(
         rv.coverage = coverage
 
 
-async def retry_cloud_options(org_id: uuid.UUID, review_id: uuid.UUID, digest: str, preferred: str | None) -> None:
+async def retry_cloud_options(
+    org_id: uuid.UUID, review_id: uuid.UUID, digest: str, preferred: str | None, done: int = 0
+) -> None:
     """Background retry of a rate-limited cloud-options call with backoff (ai.CLOUD_RETRY_DELAYS).
-    On success the options are merged into the review profile; state is kept in coverage.ai.cloud_retry."""
+    On success the options are merged into the review profile; state is kept in coverage.ai.cloud_retry.
+    ``done`` is the number of attempts already made (set when resuming after a restart)."""
     settings = get_settings()
     delays = ai.CLOUD_RETRY_DELAYS
     for attempt, delay in enumerate(delays, start=1):
+        if attempt <= done:
+            continue
         await asyncio.sleep(delay)
         retry: dict[str, object] = {"pending": True, "attempts": attempt, "max_attempts": len(delays)}
         try:
@@ -287,6 +293,58 @@ async def retry_cloud_options(org_id: uuid.UUID, review_id: uuid.UUID, digest: s
         retry["succeeded"] = True
         await _update_cloud_retry(org_id, review_id, retry, opts)
         return
+
+
+async def _rebuild_cloud_digest(org_id: uuid.UUID, review_id: uuid.UUID) -> tuple[str, str | None, int] | None:
+    """Rebuild the cloud-options prompt from persisted review data (the digest itself is never stored).
+    Returns (digest, preferred cloud, attempts already made), or None if nothing is pending."""
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org_id, user=None, principal="system:review")
+        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+        if rv is None:
+            return None
+        retry = ((rv.coverage or {}).get("ai") or {}).get("cloud_retry") or {}
+        if not isinstance(retry, dict) or retry.get("pending") is not True:
+            return None
+        ids = [uuid.UUID(x) for x in rv.source_ids or []]
+        sources = (await s.execute(select(ProductSource).where(ProductSource.id.in_(ids)))).scalars().all()
+        rows = (await s.execute(select(Finding).where(Finding.review_id == review_id))).scalars().all()
+        profile = dict(rv.profile or {})
+        stage, cloud, summary = rv.product_stage, rv.target_cloud, rv.summary
+    reqs = [(src.name, src.content) for src in sources if src.kind == "requirements" and src.content]
+    findings = [RawFinding(f.area, f.severity, f.title, f.description, f.recommendation, f.rule_id) for f in rows]
+    mapping = (profile.get("cloud_mapping") or {}).get("rows") or []
+    digest = ai.cloud_digest(profile, mapping, reqs, summary, findings, stage, cloud)
+    preferred = cloud if cloud in ai.CLOUDS else None
+    return digest, preferred, int(retry.get("attempts") or 0)
+
+
+async def resume_cloud_retries() -> int:
+    """On startup, reschedule cloud-options retries that a restart interrupted, with their remaining
+    attempts. Discovery uses a narrow SECURITY DEFINER lookup (no tenant context yet); each review is
+    then read and updated under its own organization's RLS binding."""
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=None, user=None, principal="system:review")
+        pending = (await s.execute(sql_text("SELECT id, organization_id FROM acf.pending_cloud_retries()"))).all()
+    resumed = 0
+    for review_id, org_id in pending:
+        try:
+            rebuilt = await _rebuild_cloud_digest(org_id, review_id)
+        except Exception:
+            log.exception("could not resume cloud options retry for review %s", review_id)
+            continue
+        if rebuilt is None:
+            continue
+        digest, preferred, done = rebuilt
+        max_attempts = len(ai.CLOUD_RETRY_DELAYS)
+        if done >= max_attempts:  # nothing left to try: settle the state instead of leaving it pending
+            await _update_cloud_retry(
+                org_id, review_id, {"pending": False, "attempts": done, "max_attempts": max_attempts}
+            )
+            continue
+        _spawn(retry_cloud_options(org_id, review_id, digest, preferred, done))
+        resumed += 1
+    return resumed
 
 
 def schedule(org_id: uuid.UUID, review_id: uuid.UUID) -> None:

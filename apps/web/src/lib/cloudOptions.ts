@@ -61,4 +61,18 @@ export function cloudView(profile: Record<string, unknown>, targetCloud: string 
   };
 }
 
+export const RECOMMENDATION_HEADING = "Our recommendation";
+
+/** Copy for the recommendation line. When it differs from the customer's preference, the note
+ * explains why, using the rationale from the review data. */
+export function recommendationCopy(view: CloudView): { heading: string; reason: string | null; note: string | null } | null {
+  if (!view.recommended) return null;
+  const heading = `${RECOMMENDATION_HEADING}: ${CLOUD_NAME[view.recommended]}.`;
+  if (view.preferred && view.preferred !== view.recommended) {
+    const why = `You prefer ${CLOUD_NAME[view.preferred]}; here is why we suggest ${CLOUD_NAME[view.recommended]}`;
+    return { heading, reason: null, note: view.reason ? `${why}: ${view.reason}` : `${why}.` };
+  }
+  return { heading, reason: view.reason, note: null };
+}
+
 export const COST_LABEL = { lower: "Lower relative cost", similar: "Similar relative cost", higher: "Higher relative cost" } as const;

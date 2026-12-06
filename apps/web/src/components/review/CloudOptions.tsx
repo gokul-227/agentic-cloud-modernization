@@ -3,7 +3,7 @@
 import clsx from "clsx";
 import { useState } from "react";
 import { Badge, Card } from "@/components/ui";
-import { CLOUD_KEYS, CLOUD_NAME, COST_LABEL, type CloudKey, type CloudOption, type CloudView } from "@/lib/cloudOptions";
+import { CLOUD_KEYS, CLOUD_NAME, COST_LABEL, recommendationCopy, type CloudKey, type CloudOption, type CloudView } from "@/lib/cloudOptions";
 
 function List({ title, items }: { title: string; items?: string[] }) {
   if (!items?.length) return null;
@@ -56,20 +56,18 @@ export function CloudOptions({ view, aiReason }: { view: CloudView; aiReason?: s
   const hasOptions = Object.keys(view.options).length > 0;
   if (!hasOptions && !view.legacy && !view.mapping.length) return null;
   const current = view.options[tab];
+  const copy = recommendationCopy(view);
   return (
     <Card title="Cloud options">
       {hasOptions ? (
         <>
-          {view.recommended && (
-            <p className="mb-3 text-sm">
-              <span className="font-semibold">
-                {view.preferred ? "Our pick across the three clouds" : "We would pick"}: {CLOUD_NAME[view.recommended]}.
-              </span>{" "}
-              {view.reason}
-              {view.preferred && view.preferred !== view.recommended && (
-                <span className="text-slate-500"> Your preferred cloud, {CLOUD_NAME[view.preferred]}, is shown first.</span>
-              )}
-            </p>
+          {copy && (
+            <div className="mb-3 space-y-1 text-sm">
+              <p>
+                <span className="font-semibold">{copy.heading}</span> {copy.reason}
+              </p>
+              {copy.note && <p className="text-slate-600 dark:text-slate-400">{copy.note}</p>}
+            </div>
           )}
           <div role="tablist" aria-label="Cloud provider" className="mb-4 flex gap-1 border-b border-slate-200 dark:border-slate-800">
             {CLOUD_KEYS.map((k) => (

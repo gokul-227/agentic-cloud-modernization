@@ -39,7 +39,10 @@ async def scan_for_review(
         if provider == "aws":
             raw = cfg.get("regions")
             regions = [str(r) for r in raw] if isinstance(raw, list) and raw else ["us-east-1"]
-            allow = cfg.get("region_mode") == "allowlist"  # explicit regions: scan only those
+            # Explicit regions ("allowlist"): scan only those. Anything else, including legacy
+            # connections created before region_mode existed, scans all enabled regions (owner
+            # decision); the configured regions are then only the discovery starting point.
+            allow = cfg.get("region_mode") == "allowlist"
             findings, stats = await asyncio.to_thread(
                 partial(aws.scan, allowlist=allow), str(cfg["role_arn"]), external_id, regions
             )
