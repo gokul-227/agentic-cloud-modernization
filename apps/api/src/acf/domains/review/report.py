@@ -18,6 +18,7 @@ from typing import Any
 
 from acf.domains.review.cloud_map import CLOUD_LABEL, target_clouds
 from acf.domains.review.models import AREAS, SEVERITIES
+from acf.domains.review.postprocess import NEEDS_VERIFICATION
 
 AREA_LABEL = {
     "requirements": "Requirements",
@@ -65,6 +66,40 @@ def _finding(f: Any) -> dict[str, Any]:
     }
 
 
+REQ_TITLE = {
+    "requirements": "Refined requirements",
+    "inferred_from_code": "Inferred product capabilities (inferred from code)",
+}
+
+
+def finding_counts(items: list[dict[str, Any]]) -> tuple[dict[str, int], dict[str, int]]:
+    """Severity counts as the API computes them (reviews._counts_many): per-package dependency findings
+    under a roll-up and AI claims awaiting verification are not severity-counted but reported separately."""
+    has_rollup = any(f["rule_id"] == DEP_ROLLUP for f in items)
+    counts: dict[str, int] = {}
+    separate = {"dependencies_rollup": 0, "needs_verification": 0}
+    for f in items:
+        if any(isinstance(e, dict) and e.get("type") == NEEDS_VERIFICATION for e in f.get("evidence") or []):
+            separate["needs_verification"] += 1
+        elif has_rollup and f["rule_id"].startswith("dep.") and f["rule_id"] != DEP_ROLLUP:
+            separate["dependencies_rollup"] += 1
+        else:
+            counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    return counts, separate
+
+
+_SEPARATE_LABEL = (
+    ("dependencies_rollup", "grouped dependency advisories"),
+    ("needs_verification", "unverified AI claims"),
+)
+
+
+def _separately(h: dict[str, Any]) -> str:
+    sep = h.get("counted_separately") or {}
+    parts = [f"{sep[k]} {label}" for k, label in _SEPARATE_LABEL if sep.get(k)]
+    return f"; not counted: {', '.join(parts)}" if parts else ""
+
+
 def build(review: Any, project: Any, findings: list[Any]) -> dict[str, Any]:
     """The structured report (also the JSON export)."""
     profile, coverage = _d(review.profile), _d(review.coverage)
@@ -79,9 +114,7 @@ def build(review: Any, project: Any, findings: list[Any]) -> dict[str, Any]:
     grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for f in main:
         grouped.setdefault(f["area"], {}).setdefault(f["severity"], []).append(f)
-    counts: dict[str, int] = {}
-    for f in items:
-        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    counts, counted_separately = finding_counts(items)
     per_cloud = {
         c: {
             "cloud": t.get("cloud", CLOUD_LABEL[c]),
@@ -107,13 +140,19 @@ def build(review: Any, project: Any, findings: list[Any]) -> dict[str, Any]:
             "overall_score": review.overall_score,
             "scores": {a: _d(review.scores).get(a) for a in AREAS},
             "finding_counts": counts,
+            "counted_separately": counted_separately,
         },
         "executive_summary": {
             "summary": review.summary,
             "product_understanding": ai.get("product_understanding"),
             "origin": "ai" if ai_cov.get("used") and review.summary else "none",
         },
-        "refined_requirements": {"origin": "ai", "items": _l(ai.get("requirements_refined"))},
+        "refined_requirements": {
+            "origin": "ai",
+            "basis": ai.get("requirements_basis") or "requirements",
+            "title": REQ_TITLE.get(str(ai.get("requirements_basis")), REQ_TITLE["requirements"]),
+            "items": _l(ai.get("requirements_refined")),
+        },
         "current_architecture": {
             "origin": "deterministic",
             "mermaid": targets.get("current_mermaid"),
@@ -133,6 +172,8 @@ def build(review: Any, project: Any, findings: list[Any]) -> dict[str, Any]:
         "migration_plan": {
             "origin": "ai",
             "available": bool(narrative.get("phases")),
+            "kind": narrative.get("kind") or "migration",
+            "title": "Build plan" if narrative.get("kind") == "build_plan" else "Migration plan",
             "phases": _l(narrative.get("phases")),
             "risks": _l(narrative.get("risks")),
             "rationale": narrative.get("rationale"),
@@ -235,6 +276,7 @@ def to_markdown(r: dict[str, Any]) -> str:
         f"- **Findings:** {sum(h['finding_counts'].values())} "
         + "("
         + ", ".join(f"{h['finding_counts'][s]} {s}" for s in SEVERITIES if s in h["finding_counts"])
+        + _separately(h)
         + ")",
         "",
         "| Area | Score |",
@@ -247,7 +289,7 @@ def to_markdown(r: dict[str, Any]) -> str:
     if es.get("product_understanding"):
         o += ["", f"**Product understanding (AI):** {es['product_understanding']}"]
     reqs = r["refined_requirements"]["items"]
-    o += ["", "## Refined requirements (AI)", ""]
+    o += ["", f"## {r['refined_requirements']['title']} (AI)", ""]
     o += [f"{i}. {_md(x)}" for i, x in enumerate(reqs, 1)] or ["None produced."]
     ca = r["current_architecture"]
     o += ["", "## Current architecture", ""]
@@ -296,7 +338,7 @@ def to_markdown(r: dict[str, Any]) -> str:
             o += ["", "```mermaid", str(c["mermaid"]), "```"]
         o.append("")
     mp = r["migration_plan"]
-    o += ["", "## Migration plan (AI-generated)", ""]
+    o += ["", f"## {mp['title']} (AI-generated)", ""]
     if mp["available"]:
         if mp["rationale"]:
             o += [str(mp["rationale"]), ""]
@@ -427,7 +469,7 @@ def to_html(r: dict[str, Any], diagrams: bool = True) -> str:
     b.append(
         f'<div class="grid"><div><div class="score">{_e(_score(h["overall_score"]))}</div>'
         f'<div class="muted">overall score</div></div><div>{sum(h["finding_counts"].values())} findings'
-        f"{f' ({_e(counts)})' if counts else ''}</div></div>"
+        f"{f' ({_e(counts + _separately(h))})' if counts else ''}</div></div>"
     )
     b.append("<table><tr><th>Area</th><th>Score</th></tr>")
     b += [f"<tr><td>{_e(AREA_LABEL[a])}</td><td>{_e(_score(v))}</td></tr>" for a, v in h["scores"].items()]
@@ -438,7 +480,7 @@ def to_html(r: dict[str, Any], diagrams: bool = True) -> str:
     if es.get("product_understanding"):
         b.append(f"<p><strong>Product understanding:</strong> {_e(es['product_understanding'])}</p>")
     reqs = r["refined_requirements"]["items"]
-    b.append(f"<h2>Refined requirements {_ai()}</h2>")
+    b.append(f"<h2>{_e(r['refined_requirements']['title'])} {_ai()}</h2>")
     b.append("<ol>" + "".join(f"<li>{_e(x)}</li>" for x in reqs) + "</ol>" if reqs else "<p>None produced.</p>")
     ca = r["current_architecture"]
     b.append("<h2>Current architecture</h2>")
@@ -486,7 +528,7 @@ def to_html(r: dict[str, Any], diagrams: bool = True) -> str:
         ]
         b.append("</table>" + _mermaid(c.get("mermaid")))
     mp = r["migration_plan"]
-    b.append(f"<h2>Migration plan {_ai()}</h2>")
+    b.append(f"<h2>{_e(mp['title'])} {_ai()}</h2>")
     if mp["available"]:
         if mp["rationale"]:
             b.append(f"<p>{_e(mp['rationale'])}</p>")

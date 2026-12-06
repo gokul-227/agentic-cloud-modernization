@@ -150,7 +150,7 @@ export type Review = {
   target_cloud: string | null;
   source_ids: string[];
   profile: Record<string, unknown> & {
-    ai?: { product_understanding?: string; requirements_refined?: string[]; target_architecture?: TargetArchitecture };
+    ai?: { product_understanding?: string; requirements_refined?: string[]; requirements_basis?: "requirements" | "inferred_from_code"; target_architecture?: TargetArchitecture };
     /** AI feature ideas: kept apart from findings and not counted in the score. */
     suggestions?: Suggestion[];
   };
@@ -214,7 +214,7 @@ export type Evidence = {
   packages?: number;
   advisories?: number;
 };
-export type Suggestion = { title: string; kind: "new" | "enhance"; why: string; effort: "S" | "M" | "L" | null; origin?: "ai" | "requirements" };
+export type Suggestion = { title: string; kind: "new" | "enhance" | "build"; why: string; effort: "S" | "M" | "L" | null; origin?: "ai" | "requirements" };
 export type Finding = {
   id: string;
   review_id: string;

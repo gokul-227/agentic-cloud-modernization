@@ -208,7 +208,7 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
 
       <div className="mt-6">
         <h4 className="mb-2 text-sm font-semibold">
-          Migration phases {view.narrative && <Badge tone="slate">AI-generated</Badge>}
+          {view.proposed ? "Build phases" : "Migration phases"} {view.narrative && <Badge tone="slate">AI-generated</Badge>}
         </h4>
         {narrativePending && !view.narrative ? (
           <p className="text-sm text-slate-500" role="status">

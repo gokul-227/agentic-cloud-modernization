@@ -185,15 +185,28 @@ def _retry_state(attempts: int, max_attempts: int, delays: tuple[float, ...], er
     return state
 
 
-def ai_areas(has_snapshot: bool, ai_findings: list[RawFinding] | None = None) -> set[str]:
+def _substantive(f: RawFinding) -> bool:
+    """A real analysis result: not a suggestion, not an info note, not an unverified claim."""
+    return f.rule_id != "ai.feature" and f.severity != "info" and not needs_verification(f)
+
+
+def ai_areas(
+    has_snapshot: bool, ai_findings: list[RawFinding] | None = None, has_requirements: bool = False
+) -> set[str]:
     """Areas the AI pass actually analysed. With code, the AI reviews architecture, cloud, cost and
-    performance; without code (requirements only) an area counts only if the AI reported on it, so a
-    requirements-only review never shows an untouched architecture/cost area as 100. Requirements are
-    analysed only when a requirements document exists (the deterministic scan adds that area), and
-    features only when the AI produced feature findings or suggestions."""
-    reported = {f.area for f in ai_findings or []}
+    performance; without code (requirements only) an area counts only if the AI reported a substantive
+    finding on it, so a requirements-only review never shows an untouched architecture/cloud/cost area as
+    100 (an info note such as "cloud provider undecided" is not analysis). Features are scored only with
+    real feature analysis: a requirements document, or AI feature findings that cite code evidence;
+    feature suggestions alone do not count."""
+    found = [f for f in ai_findings or [] if _substantive(f)]
+    reported = {f.area for f in found}
     base = {"architecture", "cloud", "cost", "performance"} if has_snapshot else set()
-    return base | (reported & {"architecture", "cloud", "cost", "performance", "features"})
+    out = base | (reported & {"architecture", "cloud", "cost", "performance"})
+    feature_evidence = any(f.area == "features" and any(e.get("type") == "code" for e in f.evidence) for f in found)
+    if has_requirements or feature_evidence:
+        out.add("features")
+    return out
 
 
 async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
@@ -291,7 +304,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         try:
             ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud, mapping)
             found += ai_findings
-            analysed |= ai_areas(snap is not None, ai_findings)
+            analysed |= ai_areas(snap is not None, ai_findings, bool(reqs))
             coverage["ai"] = {"used": True, "model": model, "dropped_ai": extra.pop("dropped_ai", None) or {}}
             cloud_retry = extra.pop("cloud_retry", None)
             if extra.get("partial"):
@@ -307,9 +320,9 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
                 review_retry = True
                 state = _retry_state(0, len(ai.REVIEW_RETRY_DELAYS), ai.REVIEW_RETRY_DELAYS, str(exc))
                 coverage["ai"]["review_retry"] = state
-        graph_now = profile.get("current_architecture")
-        if isinstance(graph_now, dict) and graph_now.get("nodes") and coverage["ai"].get("used"):
-            narrative, nstate = await _narrative_once(settings, graph_now, profile, cloud)
+        graph_now, _ = ai.narrative_input(profile)
+        if graph_now is not None and coverage["ai"].get("used"):
+            narrative, nstate = await _narrative_once(settings, profile, cloud)
             profile["architecture_narrative"] = narrative
             if nstate is not None:
                 narrative_retry = True
@@ -373,12 +386,21 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
     return True
 
 
-async def _narrative_once(
-    settings: Settings, graph: dict, profile: dict, cloud: str | None
-) -> tuple[dict, dict | None]:
+async def _narrative_call(settings: Settings, profile: dict, cloud: str | None) -> dict:
+    """Migration plan over the current architecture, or a phased build plan over the proposed
+    architecture for a requirements-only review; strategies aligned with the target tables."""
+    graph, mode = ai.narrative_input(profile)
+    if graph is None:
+        raise ai.InvalidNarrative("architecture graph no longer available")
+    return await ai.architecture_narrative(
+        settings, graph, ai.allowed_clouds(profile, cloud), mode, profile.get("target_architectures")
+    )
+
+
+async def _narrative_once(settings: Settings, profile: dict, cloud: str | None) -> tuple[dict, dict | None]:
     """Run the narrative call once. Returns (narrative or unavailable marker, retry state or None)."""
     try:
-        return await ai.architecture_narrative(settings, graph, ai.allowed_clouds(profile, cloud)), None
+        return await _narrative_call(settings, profile, cloud), None
     except (NoModelAvailable, ai.InvalidNarrative) as exc:
         state = None
         if ai.retryable(exc):
@@ -496,21 +518,11 @@ async def retry_cloud_options(
     )
 
 
-async def _load_graph(org_id: uuid.UUID, review_id: uuid.UUID) -> dict | None:
+async def _load_profile(org_id: uuid.UUID, review_id: uuid.UUID) -> tuple[dict, str | None] | None:
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org_id, user=None, principal="system:review")
         rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
-        graph = (rv.profile or {}).get("current_architecture") if rv is not None else None
-    return graph if isinstance(graph, dict) and graph.get("nodes") else None
-
-
-async def _allowed_clouds(org_id: uuid.UUID, review_id: uuid.UUID) -> set[str]:
-    async with sessionmaker()() as s, s.begin():
-        await _bind(s, org=org_id, user=None, principal="system:review")
-        rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
-        if rv is None:
-            return set()
-        return ai.allowed_clouds(dict(rv.profile or {}), rv.target_cloud)
+        return (dict(rv.profile or {}), rv.target_cloud) if rv is not None else None
 
 
 async def retry_narrative(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0) -> None:
@@ -519,10 +531,10 @@ async def retry_narrative(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0
     settings = get_settings()
 
     async def call() -> dict:
-        graph = await _load_graph(org_id, review_id)
-        if graph is None:
+        loaded = await _load_profile(org_id, review_id)
+        if loaded is None:
             raise ai.InvalidNarrative("architecture graph no longer available")
-        return await ai.architecture_narrative(settings, graph, await _allowed_clouds(org_id, review_id))
+        return await _narrative_call(settings, *loaded)
 
     await _retry_loop(
         org_id,
@@ -631,9 +643,8 @@ async def _apply_ai_review(
         if suggestions:
             profile["suggestions"] = suggestions
         has_snapshot = bool(coverage.get("files_analysed"))
-        analysed = {a for a in AREAS if a not in (coverage.get("not_analysed") or [])} | ai_areas(
-            has_snapshot, ai_findings
-        )
+        analysed = {a for a in AREAS if a not in (coverage.get("not_analysed") or [])}
+        analysed |= ai_areas(has_snapshot, ai_findings, "requirements" in analysed)
         all_findings = [
             RawFinding(
                 f.area,
@@ -671,9 +682,8 @@ async def _apply_ai_review(
         rv.profile, rv.coverage, rv.scores, rv.overall_score = profile, coverage, scores, overall
         if extra.get("summary"):
             rv.summary = str(extra["summary"])
-        graph = profile.get("current_architecture")
+        graph, _ = ai.narrative_input(profile)
         cloud = rv.target_cloud
-    graph = graph if isinstance(graph, dict) and graph.get("nodes") else None
     return (cloud_retry if isinstance(cloud_retry, dict) else None), graph, cloud
 
 
@@ -709,7 +719,7 @@ async def retry_ai_review(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0
                 await _bind(s, org=org, user=None, principal="system:review")
                 rv = (await s.execute(select(Review).where(Review.id == rid))).scalar_one()
                 profile = dict(rv.profile or {})
-            narrative, nstate = await _narrative_once(settings, graph, profile, cloud)
+            narrative, nstate = await _narrative_once(settings, profile, cloud)
             await _update_narrative_retry(org, rid, nstate or {"pending": False, "attempts": 0}, narrative)
             if nstate is not None:
                 _spawn(retry_narrative(org, rid))

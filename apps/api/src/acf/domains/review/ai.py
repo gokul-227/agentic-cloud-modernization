@@ -13,15 +13,17 @@ from acf.config import Settings
 from acf.domains.review import cloud_reco
 from acf.domains.review.analyzers import requirements as req_analyzer
 from acf.domains.review.analyzers.base import RawFinding, Snapshot
-from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, graph_digest, mapping_digest
+from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, graph_digest, mapping_digest, target_clouds
 from acf.domains.review.gateway import NoModelAvailable, complete_json
 from acf.domains.review.models import AREAS, SEVERITIES
 from acf.domains.review.postprocess import (
     build_facts,
     facts_digest,
+    ground_requirements,
     guard_cloud_options,
     guard_service_claims,
     new_drop_log,
+    requirements_only_findings,
     scrub_text,
     validate_against_facts,
     verify_ai_claims,
@@ -63,7 +65,7 @@ SYSTEM = """You are a principal product engineer and cloud architect reviewing a
 Return ONLY a JSON object:
 {"summary": str (4-6 sentences, plain language, for a CTO),
  "product_understanding": str,
- "requirements_refined": [str] (rewritten, testable requirements; max 10),
+ "requirements_refined": [str] (REQ_SHAPE; max 10),
  "feature_suggestions": [{"title": str, "kind": "new"|"enhance", "why": str, "effort": "S"|"M"|"L"}],
  "findings": [{"area": one of AREAS, "severity": "critical"|"high"|"medium"|"low"|"info", "title": str, "description": str,
    "recommendation": str, "effort": "S"|"M"|"L", "confidence": number 0-1, "evidence": [{"path": str, "line": int}]}]}
@@ -75,10 +77,7 @@ what the analyzers detected deterministically (IaC tools, containers, serverless
 datastores, auth): NEVER claim something listed as present is missing (e.g. no "No infrastructure as code" or
 "beyond CloudFormation" when IaC exists, no "No CI" when CI exists), and do not suggest containers for a
 serverless workload unless the material shows a need; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices.
-requirements_refined MUST keep every listed non-functional requirement with its exact numbers (availability,
-latency, burst, RPO/RTO, residency, compliance, retention, budget, scale); for requirements-only input also
-consider the listed engineering considerations (queues for bursty jobs, idempotent webhooks, tax/FX sources,
-PDF generation, email deliverability, audit trail) and raise the important ones as findings; never assert that
+REQ_RULES never assert that
 a cloud service holds a compliance certification (PCI DSS, HIPAA, SOC 2, ISO 27001, ...) — say "verify that X is
 in scope for Y" instead."""
 
@@ -102,6 +101,65 @@ cites at least one signal id (e.g. [stack.dotnet]) of the cloud you pick and exp
 ranking; if the customer is already invested in a cloud, keep it unless the evidence is strong. Relative cost
 levels are also computed deterministically from pricing models: use the given level per cloud and explain
 its drivers; do not invent different levels."""
+
+# requirements_refined depends on whether a requirements source exists: without one it lists product
+# capabilities inferred from the code only (never invented NFRs, compliance, budgets or regions).
+REQ_SHAPE = {True: "rewritten, testable requirements", False: "inferred product capabilities, from code evidence only"}
+REQ_RULES = {
+    True: """requirements_refined MUST keep every listed non-functional requirement with its exact numbers (availability,
+latency, burst, RPO/RTO, residency, compliance, retention, budget, scale); for requirements-only input also
+consider the listed engineering considerations (queues for bursty jobs, idempotent webhooks, tax/FX sources,
+PDF generation, email deliverability, audit trail) and raise the important ones as findings; engineering
+to-dos belong in findings or feature_suggestions, not in requirements_refined; for requirements-only input
+there is no code yet, so never report missing IaC, CI, tests, Docker or observability as findings (they are
+part of the build plan: put them in feature_suggestions); if the requirements scope card handling to a hosted
+provider (e.g. PCI DSS SAQ A via Stripe Checkout) treat PCI scope as low risk;""",
+    False: """there is NO requirements document: requirements_refined lists the product capabilities observed in the
+code (routes, data models, UI pages, jobs listed under "Code evidence for product capabilities"), each phrased
+as "Users can ..." or "The system ..."; NEVER invent non-functional targets (availability %, latency, RPO/RTO,
+concurrent users, budgets, regions, data residency, compliance frameworks such as PCI DSS or GDPR) that the
+code does not state; engineering to-dos (add CI, implement tests, upgrade dependencies, add IaC) belong in
+findings or feature_suggestions, never in requirements_refined;""",
+}
+REQUIREMENTS_BASIS = {True: "requirements", False: "inferred_from_code"}
+
+
+def system_prompt(has_requirements: bool) -> str:
+    return (
+        SYSTEM.replace("AREAS", "|".join(AREAS))
+        .replace("REQ_SHAPE", REQ_SHAPE[has_requirements])
+        .replace("REQ_RULES", REQ_RULES[has_requirements])
+    )
+
+
+# Paths that show what the product does: routes/controllers, data models, UI pages and jobs.
+_CAPABILITY_PATH = re.compile(
+    r"(^|/)(routes?|controllers?|views?|api|pages|app|handlers?|endpoints?|resources|models?|entities|domain|"
+    r"schema|migrations|jobs|workers|tasks|graphql)(/|\.)|(^|/)(page|route|views|models|urls|schema)\.\w+$|"
+    r"schema\.prisma$|controller\.\w+$",
+    re.I,
+)
+_CONFIG_PATH = re.compile(
+    r"(^|/)(application[\w-]*\.(ya?ml|properties)|settings[\w-]*\.py|appsettings[\w.-]*\.json|\.env\.example|"
+    r"(docker-)?compose[\w.-]*\.ya?ml|[\w-]+\.tf|values[\w-]*\.ya?ml|serverless\.ya?ml|config/[\w/.-]+\.(ya?ml|json|rb))$",
+    re.I,
+)
+
+
+def capability_paths(snap: Snapshot | None, limit: int = 60) -> list[str]:
+    """File paths that evidence product capabilities (routes, models, pages, jobs), tests excluded."""
+    if snap is None:
+        return []
+    return [p for p in sorted(snap.files) if _CAPABILITY_PATH.search(p) and "test" not in p.lower()][:limit]
+
+
+def grounding_evidence(snap: Snapshot | None, requirements: list[tuple[str, str]], limit: int = 200_000) -> str:
+    """Text that may support specific requirement claims: requirement sources plus configuration files."""
+    parts = [t for _, t in requirements]
+    if snap is not None:
+        parts += [f.text or "" for f in snap.text_files() if _CONFIG_PATH.search(f.path)]
+    return "\n".join(parts)[:limit]
+
 
 LEVELS = ("lower", "similar", "higher")
 # Deterministic ranking and cost levels travel inside the cloud digest (the background retry rebuilds
@@ -314,7 +372,16 @@ Rules: use ONLY component ids that appear in the graph; never state prices, curr
 percentages; data stores usually move before or with the services that use them. Strategy vocabulary:
 rehost = the same component lifted-and-shifted onto VMs or containers; replatform = moved onto a managed
 service (e.g. a self-run database to RDS / Cloud SQL / Azure Database is replatform, not rehost)."""
-STRATEGIES = ("rehost", "replatform", "refactor", "retain", "retire")
+BUILD_SYSTEM = """You are a principal cloud architect planning how to BUILD a new product on managed cloud
+services. There is no existing code: the PROPOSED architecture (derived from the requirements) is given as a
+component graph: id | kind | tech, then edges.
+Return ONLY a JSON object:
+{"phases": [{"name": str, "components": [{"id": component id from the graph, "strategy": "build",
+"why": str (1 sentence)}]}] (2-4 phases, in build order, e.g. foundations, core flows, scale and hardening),
+ "risks": [str] (max 5), "rationale": str (2-4 sentences)}
+Rules: use ONLY component ids that appear in the graph; never state prices, currency amounts or
+percentages; build data stores and identity before the services that use them."""
+STRATEGIES = ("rehost", "replatform", "refactor", "retain", "retire", "build")
 
 
 class InvalidNarrative(ValueError):
@@ -341,12 +408,16 @@ _STRATEGY_SYNONYMS = {
     "retire": "retire",
     "decommission": "retire",
     "remove": "retire",
+    "build": "build",
+    "new": "build",
+    "greenfield": "build",
 }
 # "why" text that shows the component lands on a managed service (so it is a replatform, not a rehost) ...
 _MANAGED = re.compile(
     r"\b(managed|rds|aurora|cloud sql|alloydb|azure (database|sql|cache)|sql database|cosmos|elasticache|memorystore|"
     r"dynamodb|firestore|spanner|sqs|sns|pub/?sub|service bus|event hubs?|msk|opensearch|cloud storage|s3|blob storage|"
-    r"amazon mq|cloud run|app service|container apps|app engine|elastic beanstalk|lambda|cloud functions)\b",
+    r"amazon mq|cloud run|app service|container apps|app engine|elastic beanstalk|lambda|cloud functions|"
+    r"app runner|fargate|amplify)\b",
     re.I,
 )
 # ... or is lifted unchanged onto VMs/containers (a rehost).
@@ -387,8 +458,42 @@ def _node_index(graph: dict) -> dict[str, str]:
     return idx
 
 
-def validate_narrative(data: dict, graph: dict) -> dict:
-    """Keep only phases/components that reference components in the graph. Raises when nothing is left."""
+def table_strategies(targets: object) -> dict[str, str]:
+    """Default strategy per component from the deterministic target tables, when all clouds agree."""
+    seen: dict[str, set[str]] = {}
+    for block in target_clouds(targets).values():
+        for row in block.get("rows") or []:
+            if isinstance(row, dict) and row.get("component") and row.get("strategy") in STRATEGIES:
+                seen.setdefault(str(row["component"]), set()).add(str(row["strategy"]))
+    return {c: next(iter(v)) for c, v in seen.items() if len(v) == 1}
+
+
+def _align(narrative: dict, table: dict[str, str]) -> dict:
+    """The narrative must not contradict the target table: where the table has a strategy for a
+    component (e.g. a containerised Next.js app on App Runner / Cloud Run = replatform), it wins, and a
+    "lift-and-shift" explanation that no longer fits is replaced."""
+    aligned = 0
+    for p in narrative["phases"]:
+        for c in p["components"]:
+            want = table.get(c["id"])
+            # only the rehost/replatform distinction is deterministic; retain/retire/refactor are judgements
+            if want and want != c["strategy"] and {want, c["strategy"]} <= {"rehost", "replatform"}:
+                aligned += 1
+                if want == "replatform" and _LIFT.search(c["why"]):
+                    c["why"] = "Move onto a managed platform service (see the target architecture table)."
+                c["strategy"] = want
+    narrative["strategies"] = {}
+    for p in narrative["phases"]:
+        for c in p["components"]:
+            narrative["strategies"].setdefault(c["id"], c["strategy"])
+    if aligned:
+        narrative["aligned_with_table"] = aligned
+    return narrative
+
+
+def validate_narrative(data: dict, graph: dict, mode: str = "migrate") -> dict:
+    """Keep only phases/components that reference components in the graph. Raises when nothing is left.
+    ``mode`` "build" (requirements only: no current system) forces the "build" strategy."""
     known = {str(n["id"]) for n in graph.get("nodes") or []}
     index = _node_index(graph)
     phases = []
@@ -403,7 +508,10 @@ def validate_narrative(data: dict, graph: dict) -> dict:
             if nid is None:
                 continue  # unknown component: dropped as unsupported
             why = guard_service_claims(_clean(c.get("why"), 300))
-            comps.append({"id": nid, "strategy": normalize_strategy(c.get("strategy"), why), "why": why})
+            strategy = "build" if mode == "build" else normalize_strategy(c.get("strategy"), why)
+            if strategy == "build" and mode != "build":
+                strategy = "refactor"  # an existing component is not built from scratch
+            comps.append({"id": nid, "strategy": strategy, "why": why})
         if comps:
             phases.append({"name": _clean(p.get("name"), 120) or f"Phase {len(phases) + 1}", "components": comps})
     if not phases:
@@ -422,6 +530,7 @@ def validate_narrative(data: dict, graph: dict) -> dict:
             strategies.setdefault(c["id"], c["strategy"])
     return {
         "origin": "ai",
+        "kind": "build_plan" if mode == "build" else "migration",
         "phases": phases,
         "strategies": strategies,
         "risks": risks,
@@ -429,14 +538,37 @@ def validate_narrative(data: dict, graph: dict) -> dict:
     }
 
 
-async def architecture_narrative(settings: Settings, graph: dict, allowed: set[str] | None = None) -> dict:
-    """Third, small AI call: migration phases, risks and rationale over the compact graph only.
-    ``allowed`` (clouds with evidence, plus the preferred one) guards against invented current clouds."""
+def narrative_input(profile: dict) -> tuple[dict | None, str]:
+    """(graph, mode) for the narrative call: the current architecture (migration plan) or, for a
+    requirements-only review, the proposed architecture from the requirements (phased build plan)."""
+    graph = profile.get("current_architecture") if isinstance(profile, dict) else None
+    if isinstance(graph, dict) and graph.get("nodes"):
+        return graph, "migrate"
+    targets = profile.get("target_architectures") if isinstance(profile, dict) else None
+    proposed = targets.get("proposed") if isinstance(targets, dict) else None
+    if isinstance(proposed, dict) and proposed.get("nodes"):
+        return proposed, "build"
+    return None, "migrate"
+
+
+async def architecture_narrative(
+    settings: Settings,
+    graph: dict,
+    allowed: set[str] | None = None,
+    mode: str = "migrate",
+    targets: object = None,
+) -> dict:
+    """Third, small AI call: migration phases (or, with mode "build", a phased build plan for a
+    requirements-only review), risks and rationale over the compact graph only. ``allowed`` (clouds with
+    evidence, plus the preferred one) guards against invented current clouds; ``targets`` (the
+    deterministic target tables) wins over the narrative's per-component strategy."""
     text = graph_digest(graph)
     if not text:
         raise InvalidNarrative("empty architecture graph")
-    data, model = await complete_json(settings, ARCH_SYSTEM, text, max_tokens=1200)
-    out = validate_narrative(data, graph)
+    data, model = await complete_json(settings, BUILD_SYSTEM if mode == "build" else ARCH_SYSTEM, text, max_tokens=1200)
+    out = validate_narrative(data, graph, mode)
+    if mode != "build":
+        out = _align(out, table_strategies(targets))
     if allowed is not None:
         out["rationale"] = guard_clouds(out["rationale"], allowed)
         out["risks"] = [r for r in (guard_clouds(x, allowed) for x in out["risks"]) if r]
@@ -515,6 +647,11 @@ def digest(
     ]
     for name, text in requirements:
         parts.append(f"## Requirements document: {name}\n{text[:5000]}")
+    if not requirements and snap is not None:
+        caps = capability_paths(snap)
+        parts.append(
+            "No requirements document. Code evidence for product capabilities: " + (", ".join(caps) or "none found")
+        )
     nfrs = profile.get("requirements_nfr") if isinstance(profile, dict) else None
     if nfrs:
         parts.append(
@@ -572,7 +709,7 @@ async def review(
     failed; the findings/summary are still valid then."""
     data, model = await complete_json(
         settings,
-        SYSTEM.replace("AREAS", "|".join(AREAS)),
+        system_prompt(bool(requirements)),
         digest(snap, requirements, profile, prior, stage, cloud),
         max_tokens=2500,
     )
@@ -626,12 +763,25 @@ async def review(
                 )
             )
     out = validate_against_facts(out, facts, dropped)
+    if snap is None and requirements:
+        requirements_only_findings(out, "\n".join(t for _, t in requirements), dropped)
 
     def text_guard(x: object) -> str:
         return guard_service_claims(scrub_text(guard_clouds(x, allowed), facts, dropped), dropped)
 
     refined_raw = data.get("requirements_refined") if isinstance(data.get("requirements_refined"), list) else []
     refined = [r for r in (text_guard(x) for x in refined_raw) if r]
+    refined, todos = ground_requirements(refined, grounding_evidence(snap, requirements), bool(requirements), dropped)
+    seen = {f.title.lower() for f in out}
+    for t in todos[:6]:
+        title = "Enhance: " + t[:250]
+        if title.lower() not in seen:
+            out.append(
+                RawFinding(
+                    "features", "info", title, "Engineering work proposed by the AI review.",
+                    "Plan it in the roadmap.", "ai.feature", [{"type": "ai_reasoning"}], None, "ai", 0.6,
+                )
+            )  # fmt: skip
     nfrs = profile.get("requirements_nfr") if isinstance(profile, dict) else None
     refined, reinserted = req_analyzer.preserve_nfrs(refined, nfrs if isinstance(nfrs, list) else [])
     if reinserted:
@@ -640,6 +790,7 @@ async def review(
         "summary": text_guard(data.get("summary")) or None,
         "product_understanding": text_guard(data.get("product_understanding")) or None,
         "requirements_refined": refined,
+        "requirements_basis": REQUIREMENTS_BASIS[bool(requirements)],
     }
     # In-memory only: the engine moves it to coverage.ai.dropped_ai.
     extra["dropped_ai"] = dropped

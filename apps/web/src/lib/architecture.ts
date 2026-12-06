@@ -133,6 +133,7 @@ export const STRATEGY_LABEL: Record<string, string> = {
   retain: "Retain",
   retire: "Retire",
   new: "New (proposed)",
+  build: "Build",
 };
 
 /** Visual style per component kind; colours are shared by the table badges and the Mermaid classes. */

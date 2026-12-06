@@ -187,9 +187,10 @@ def test_requirements_only_scores_null_for_unanalysed_areas():
     assert scores["features"] is None and scores["cloud"] is None
     assert overall == scores["requirements"]
     assert score_coverage(analysed) == {"analysed": 1, "total": len(AREAS), "percent": round(100 / len(AREAS))}
-    # the AI did report on architecture and features: those areas count
+    # a substantive AI architecture finding counts; a feature suggestion alone does not score features
     more = ai_areas(False, [_f("architecture", origin="ai"), _f("features", "info", "ai", "ai.feature")])
-    assert more == {"architecture", "features"}
+    assert more == {"architecture"}
+    assert "features" in ai_areas(False, [], has_requirements=True)
 
 
 def test_code_review_without_requirements_doc_has_null_requirements():

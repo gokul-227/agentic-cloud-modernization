@@ -430,8 +430,12 @@ def split_suggestions(findings: list[RawFinding]) -> tuple[list[RawFinding], lis
     for f in findings:
         if f.origin == "ai" and (f.rule_id == "ai.feature" or (f.area == "features" and f.severity == "info")):
             title = f.title
-            kind = "new" if title.startswith("New feature: ") else "enhance"
-            for prefix in ("New feature: ", "Enhance: "):
+            kind = "enhance"
+            if title.startswith("New feature: "):
+                kind = "new"
+            elif title.startswith("Build plan: "):
+                kind = "build"
+            for prefix in ("New feature: ", "Enhance: ", "Build plan: "):
                 title = title.removeprefix(prefix)
             suggestions.append({"title": title, "kind": kind, "why": f.description, "effort": f.effort, "origin": "ai"})
         else:
@@ -734,3 +738,106 @@ def guard_cloud_options(opts: dict, log: dict | None = None) -> dict:
     if "recommendation_reason" in opts:
         opts["recommendation_reason"] = guard_service_claims(opts.get("recommendation_reason"), log)
     return opts
+
+
+# --- 7. Requirements grounding: refined requirements must come from a requirements source or the code ---
+_COMPLIANCE = re.compile(
+    r"\b(gdpr|pci(?:[- ]?dss)?|hipaa|soc ?[123]|iso ?2700[12]|fedramp|hitrust|irap|ccpa|sox|privacy act|saq)\b", re.I
+)
+_REGION = re.compile(
+    r"\b(european union|europe|united states|australia|canada|india|japan|"
+    r"data residency|residen(?:cy|t)|sovereign\w*|regions?)\b",
+    re.I,
+)
+_REGION_CODE = re.compile(r"\b(EU|US|USA|UK|APAC|EMEA|ANZ)\b")  # case-sensitive: "us" is a pronoun
+_BUDGET = re.compile(r"[$€£¥]|\b(budget|spend|usd|eur|gbp|cost cap)\b", re.I)
+_USERS = re.compile(r"\b\d[\d,.]*\s*(?:k|m)?\s*(?:concurrent )?(?:users|tenants|customers|accounts|sessions)\b", re.I)
+# Numeric targets: percentages, durations, multipliers, RPO/RTO and percentiles.
+_TARGET = re.compile(
+    r"\d[\d,.]*\s*(?:%|ms\b|s\b|sec\w*|seconds?|minutes?|mins?|hours?|hrs?|days?|months?|years?|x\b|×)|"
+    r"\b(?:rpo|rto|p9\d|p50)\b",
+    re.I,
+)
+_TODO = re.compile(
+    r"^\s*(implement|establish|define|add|configure|deploy|upgrade|replace|document|ensure|set ?up|introduce|"
+    r"adopt|migrate|enable|integrate|automate|refactor|harden|remove|fix|patch|containeri[sz]e)\b",
+    re.I,
+)
+
+
+def _claims(text: str) -> list[str]:
+    """Specific, checkable claims in a requirement: compliance frameworks, regions, user counts and numeric
+    targets (lower-cased), plus "budget" for any budget or currency statement."""
+    out: list[str] = []
+    for rx in (_COMPLIANCE, _REGION, _REGION_CODE, _USERS, _TARGET):
+        out += [m.group(0).lower() for m in rx.finditer(text)]
+    if _BUDGET.search(text):
+        out.append("budget")
+    return out
+
+
+def _supported(claim: str, evidence: str) -> bool:
+    if claim == "budget":
+        return bool(_BUDGET.search(evidence))
+    if re.search(r"residen|sovereign|^regions?$", claim):  # a topic word: supported by any stated location
+        return bool(re.search(r"residen|sovereign|\b(eu|us|uk|apac|emea|anz)\b|stored in|region", evidence))
+    if re.match(r"\d", claim):
+        return re.sub(r"[\s,]", "", claim) in re.sub(r"[\s,]", "", evidence)
+    return re.search(rf"\b{re.escape(claim)}\b", evidence) is not None
+
+
+def ground_requirements(
+    refined: list[str], evidence: str, has_requirements: bool, log: dict | None = None
+) -> tuple[list[str], list[str]]:
+    """Drop refined requirements that state numeric targets, compliance frameworks, budgets, regions or
+    user counts not present in ``evidence`` (requirements text plus configuration from the code).
+    Without a requirements source, engineering to-dos ("Implement CI ...") are not requirements: they
+    are returned separately as suggestions. Returns (requirements, to-dos)."""
+    low = evidence.lower()
+    kept: list[str] = []
+    todos: list[str] = []
+    for r in refined:
+        if not has_requirements and _TODO.search(r):
+            _count(log, "requirements", "engineering_todo")
+            todos.append(r)
+            continue
+        if any(not _supported(c, low) for c in _claims(r)):
+            _count(log, "requirements", "unsupported_target")
+            continue
+        kept.append(r)
+    return kept, todos
+
+
+# --- 8. Requirements-only reviews: code-absence findings are false positives; calibrate PCI severity ---
+_ABSENT = re.compile(
+    r"\b(no|not|never|lacks?|lacking|lack of|missing|without|absent|absence of|undetected|undefined)\b", re.I
+)
+_CODE_TOPIC = re.compile(
+    r"infrastructure[- ]as[- ]code|\biac\b|terraform|\bci\b|ci/cd|pipeline|\btests?\b|testing|test suite|"
+    r"docker|container|observability|monitoring|logging|tracing|metrics|health ?checks?",
+    re.I,
+)
+_HOSTED_PAYMENTS = re.compile(
+    r"\bsaq[- ]?a\b(?![- ]?ep)|hosted (?:payment|checkout)|stripe (?:checkout|elements|payment links?)|"
+    r"(?:never|not|don't|do not) store (?:card|pan)|tokeni[sz]ed (?:card|payment)s?",
+    re.I,
+)
+_PCI = re.compile(r"\bpci\b", re.I)
+
+
+def requirements_only_findings(findings: list[RawFinding], requirements_text: str, log: dict | None = None) -> None:
+    """For a review without code: AI findings about something missing from the code (IaC, CI, tests,
+    Docker, observability) become build-plan suggestions, and PCI findings are calibrated to low when
+    the requirements already scope card handling to a hosted payment provider (SAQ A). In place."""
+    hosted = bool(_HOSTED_PAYMENTS.search(requirements_text))
+    for f in findings:
+        if f.origin != "ai" or f.rule_id == "ai.feature":
+            continue
+        if _ABSENT.search(f.title) and _CODE_TOPIC.search(f.title):
+            _count(log, "downgraded", "code_absence_without_code")
+            f.area, f.severity, f.rule_id = "features", "info", "ai.feature"
+            f.title = "Build plan: " + f.title
+            continue
+        if hosted and _PCI.search(f"{f.title} {f.description}") and SEV_RANK.get(f.severity, 0) > SEV_RANK["low"]:
+            _count(log, "downgraded", "pci_hosted_payments")
+            f.severity = "low"

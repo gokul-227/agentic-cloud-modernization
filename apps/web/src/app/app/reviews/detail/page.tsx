@@ -327,7 +327,10 @@ function Report() {
           <CostEfficiency view={costView(prof)} />
 
           {!!ai?.requirements_refined?.length && (
-            <Card title="Refined requirements">
+            <Card title={ai.requirements_basis === "inferred_from_code" ? "Inferred product capabilities" : "Refined requirements"}>
+              {ai.requirements_basis === "inferred_from_code" && (
+                <p className="mb-2 text-xs text-slate-500">Inferred from code (routes, models, pages). No requirements document was provided.</p>
+              )}
               <ul className="list-disc space-y-1 pl-5 text-sm">
                 {ai.requirements_refined.map((q, i) => <li key={i}>{q}</li>)}
               </ul>
@@ -340,7 +343,7 @@ function Report() {
               <ul className="space-y-2 text-sm">
                 {r.profile.suggestions.map((sg, i) => (
                   <li key={i} className="flex items-start gap-2">
-                    <Badge tone={sg.kind === "new" ? "brand" : "slate"}>{sg.kind === "new" ? "new" : "enhance"}</Badge>
+                    <Badge tone={sg.kind === "new" ? "brand" : "slate"}>{sg.kind === "new" ? "new" : sg.kind === "build" ? "build plan" : "enhance"}</Badge>
                     <div className="flex-1">
                       <span className="font-medium">{sg.title}</span>
                       {sg.effort && <span className="ml-2 text-xs text-slate-500">Effort {sg.effort}</span>}
