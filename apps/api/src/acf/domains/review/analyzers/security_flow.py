@@ -15,7 +15,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from acf.domains.review.analyzers.base import RawFinding, Snapshot, plausible_secret, snippet
+from acf.domains.review.analyzers.base import (
+    SUPPRESSED_NOTE,
+    RawFinding,
+    Snapshot,
+    nonprod_reason,
+    plausible_secret,
+    snippet,
+    suppressed_at,
+)
 
 MAX_PER_RULE = 25
 AddFn = Callable[[str, str, int, str], None]
@@ -167,6 +175,26 @@ META = {
             "A07",
             "A secret/password/token setting has a literal value committed to the repository.",
             "Load the value from the environment or a secrets manager, rotate the exposed value.",
+        ),
+        Meta(
+            "flow.hardcoded-secret-config",
+            "medium",
+            "Credential committed in application configuration",
+            "CWE-798",
+            "A07",
+            "A connection string or settings file contains a literal password or secret.",
+            "Move the credential to environment variables / a secrets manager and reference it from configuration.",
+        ),
+        Meta(
+            "flow.hardcoded-secret-dev",
+            "low",
+            "Credential in local/dev/docker configuration",
+            "CWE-798",
+            "A07",
+            "A local, Docker or development configuration (compose environment, appsettings.Development/Docker, dev "
+            "profile) sets a literal password. Usually a throwaway dev value, but it is often reused or copied to "
+            "real environments.",
+            "Use an untracked .env file or the secret store even for local stacks, and never reuse dev passwords.",
         ),
         Meta(
             "flow.csrf-disabled",
@@ -592,8 +620,38 @@ PLACEHOLDER = re.compile(
     r"|^[<{\[$%]|\$\{|\{\{|%\(|^env[:(]|process\.env|os\.environ|getenv|(?-i:^[A-Z][A-Z0-9_]+$)|://|^/|\s"
     r"|example|placeholder|changeme|xxxx|\*\*\*"
 )
-SECRET_SKIP_PATH = re.compile(r"(^|/)\.github/|(^|/)(?:docker-)?compose[\w.-]*\.ya?ml$")
-SECRET_EXTS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".py", ".java", ".kt", ".go", ".php", ".rb"} | CONFIG_EXT
+SECRET_SKIP_PATH = re.compile(r"(^|/)\.github/")
+COMPOSE_PATH = re.compile(r"(^|/)(?:docker-)?compose[\w.-]*\.ya?ml$")
+# Languages only scanned for hard-coded secrets (C# `const string`, Scala/Swift/Rust/Dart constants).
+SECRET_ONLY_EXT = {".cs", ".scala", ".swift", ".rs", ".dart", ".groovy"}
+# Settings files whose secrets sit in JSON keys or connection strings (appsettings*.json, web.config).
+APP_CONFIG_EXT = {".json", ".xml", ".config"}
+SECRET_EXTS = (
+    {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py", ".java", ".kt", ".go", ".php", ".rb"}
+    | CONFIG_EXT
+    | SECRET_ONLY_EXT
+    | APP_CONFIG_EXT
+)
+CODE_SECRET_EXTS = set(LANG_BY_EXT) | SECRET_ONLY_EXT
+# `Password=...;` / `pwd=...` inside a connection string (JSON, XML, YAML, properties).
+CONN_PASSWORD = re.compile(r"""(?i)(?<![\w])(?P<key>password|pwd)\s*=\s*(?P<val>[^;"'\s<>&]{4,})""")
+# Compose `environment:` entries: list form `- KEY=value` and map form `KEY: value`.
+COMPOSE_ENV = re.compile(
+    r"""(?im)^\s*(?:-\s*)?["']?(?P<key>"""
+    + SECRET_NAME_RE
+    + r""")\s*(?:=|:\s)\s*(?P<q>["']?)(?P<val>[^"'\s#]{4,})(?P=q)\s*$"""
+)
+# Local / Docker / development configuration: findings there are reported at low severity.
+DEV_CONFIG_PATH = re.compile(
+    r"(?i)(^|/)(?:docker-)?compose[\w.-]*\.ya?ml$|(^|/)\.devcontainer/|(^|/)(docker|local|dev)/"
+    r"|[._-](?:dev|development|local|docker|test|testing|ci)(?:\.[\w-]+)?\.(?:json|ya?ml|properties|config|env|toml|ini)$"
+)
+JSON_KEY_SKIP = re.compile(r"(?i)^(?:\$schema|version)$")
+APP_CONFIG_NAME = re.compile(
+    r"(?i)(^|/)(?:appsettings[\w.-]*\.json|[\w.-]*settings[\w.-]*\.(?:json|xml)|(?:web|app)[\w.-]*\.config"
+    r"|secrets?[\w.-]*\.json|credentials?[\w.-]*\.json|config(?:uration)?[\w.-]*\.(?:json|xml)"
+    r"|(?:persistence|context|hibernate\.cfg|server|standalone)\.xml)$"
+)
 
 CSRF_ACTIVE = re.compile(
     r"\b(?:csrf|csurf|lusca|csrfProtection|doubleCsrf|csrfSync)\b\s*\(|require\(\s*['\"]csurf['\"]|from\s+['\"]csurf['\"]"
@@ -879,40 +937,69 @@ def _scan_patterns(path: str, lang: str, text: str, code: str, add: AddFn) -> No
             add("flow.csrf-disabled", path, ln, snippet(text, ln))
 
 
+def _secret_rule(path: str, ext: str) -> str:
+    """Severity tier for a secret found in this file: code high, app config medium, dev/docker config low."""
+    if DEV_CONFIG_PATH.search(path):
+        return "flow.hardcoded-secret-dev"
+    if ext in CODE_SECRET_EXTS or ext == ".env":
+        return "flow.hardcoded-secret"
+    if ext in APP_CONFIG_EXT:
+        return "flow.hardcoded-secret-config"
+    return "flow.hardcoded-secret"
+
+
 def _scan_secrets(path: str, ext: str, text: str, code: str, add: AddFn) -> None:
-    pat = SECRET_CFG if ext in CONFIG_EXT else SECRET_CODE
-    for m in pat.finditer(code):
-        key, val = m.group("key").strip("\"' "), m.group("val")
-        if SECRET_NAME_RE_SKIP.search(key.split(".")[-1]) or PLACEHOLDER.search(val):
-            continue
-        if len(set(val)) < 4 or SCOPE_LIKE.match(val) or re.search(r"(?i)token_?key$|_key_name$", key):
-            continue
-        if not plausible_secret(key, val):
-            continue
-        ln = code.count("\n", 0, m.start("val")) + 1
-        line = snippet(text, ln, max_len=400)
-        if len(line) >= 400:  # minified / generated one-liners
-            continue
-        add("flow.hardcoded-secret", path, ln, line.replace(val, "[redacted]")[:200])
+    rule = _secret_rule(path, ext)
+    if COMPOSE_PATH.search(path):
+        pats = [COMPOSE_ENV, CONN_PASSWORD]
+    elif ext in CONFIG_EXT:
+        pats = [SECRET_CFG, CONN_PASSWORD]
+    elif ext in APP_CONFIG_EXT:
+        pats = [SECRET_CODE, CONN_PASSWORD]
+    else:
+        pats = [SECRET_CODE]
+    for pat in pats:
+        for m in pat.finditer(code):
+            key, val = m.group("key").strip("\"' "), m.group("val")
+            if JSON_KEY_SKIP.match(key):
+                continue
+            if pat is not CONN_PASSWORD and SECRET_NAME_RE_SKIP.search(key.split(".")[-1]):
+                continue
+            if re.sub(r"[\W_]", "", val).lower() == re.sub(r"[\W_]", "", key.split(".")[-1]).lower():
+                continue  # value names the key itself (`ChangePassword => "ChangePassword"`), not a secret
+            if PLACEHOLDER.search(val) or len(set(val)) < 4 or SCOPE_LIKE.match(val):
+                continue
+            if re.search(r"(?i)token_?key$|_key_name$", key) or not plausible_secret(key, val):
+                continue
+            ln = code.count("\n", 0, m.start("val")) + 1
+            line = snippet(text, ln, max_len=400)
+            if len(line) >= 400 and pat is not CONN_PASSWORD:  # minified / generated one-liners
+                continue
+            add(rule, path, ln, line.replace(val, "[redacted]")[:200])
 
 
 def scan(snap: Snapshot) -> list[RawFinding]:
     hits: dict[str, list[dict[str, object]]] = {}
+    suppressed: dict[str, list[dict[str, object]]] = {}
     seen: set[tuple[str, str, int]] = set()
+    current = {"text": ""}
 
     def add(rule: str, path: str, ln: int, snip: str) -> None:
         key = (rule, path, ln)
-        if key in seen or len(hits.get(rule, [])) >= MAX_PER_RULE:
+        bucket = suppressed if suppressed_at(current["text"], ln) else hits
+        if key in seen or len(bucket.get(rule, [])) >= MAX_PER_RULE:
             return
         seen.add(key)
-        hits.setdefault(rule, []).append(_evidence(META[rule], path, ln, snip))
+        bucket.setdefault(rule, []).append(_evidence(META[rule], path, ln, snip))
 
     for f in snap.text_files():
         assert f.text is not None
-        if SKIP_PATH.search(f.path) or len(f.text) / (f.text.count("\n") + 1) > 300:
-            continue  # tests/fixtures/docs and minified or generated bundles
+        if SKIP_PATH.search(f.path) or nonprod_reason(f.path) or len(f.text) / (f.text.count("\n") + 1) > 300:
+            continue  # tests/fixtures/docs/migrations and minified or generated bundles
+        current["text"] = f.text
         ext = _ext(f.path)
         lang = LANG_BY_EXT.get(ext)
+        code = f.text
         if lang:
             code = strip_comments(f.text, lang)
             _scan_taint(f.path, lang, f.text, code, add)
@@ -922,19 +1009,36 @@ def scan(snap: Snapshot) -> list[RawFinding]:
         elif ext in CONFIG_EXT:
             code = strip_comments(f.text, "cfg")
             _scan_patterns(f.path, "cfg", f.text, code, add)
-        else:
+        elif ext in SECRET_ONLY_EXT:
+            code = strip_comments(f.text, "java")
+        elif ext not in APP_CONFIG_EXT or not APP_CONFIG_NAME.search(f.path) or snap.excluded_reason(f):
             continue
         if ext in SECRET_EXTS and not SECRET_SKIP_PATH.search(f.path):
-            _scan_secrets(f.path, ext, f.text, code if lang or ext in CONFIG_EXT else f.text, add)
+            _scan_secrets(f.path, ext, f.text, code, add)
     out = []
-    for rid, ev in hits.items():
-        meta = META[rid]
-        n = len(ev)
-        where = f" Found in {n}{'+' if n >= MAX_PER_RULE else ''} places." if n > 1 else ""
-        desc = f"{meta.description} ({meta.cwe}, OWASP {OWASP[meta.owasp]}).{where}"
-        out.append(
-            RawFinding(
-                "security", meta.severity, meta.title, desc, meta.fix, rid, ev, "S" if n < 5 else "M", confidence=0.8
+    for group, sev_override in ((hits, None), (suppressed, "info")):
+        for rid, ev in group.items():
+            meta = META[rid]
+            n = len(ev)
+            where = f" Found in {n}{'+' if n >= MAX_PER_RULE else ''} places." if n > 1 else ""
+            desc = f"{meta.description} ({meta.cwe}, OWASP {OWASP[meta.owasp]}).{where}"
+            title, rule_id = meta.title, rid
+            if sev_override:
+                desc += f" All locations are {SUPPRESSED_NOTE} (//nolint, # nosec or NOSONAR); verify the waiver."
+                title, rule_id = f"{meta.title} ({SUPPRESSED_NOTE})", f"{rid}-suppressed"
+                for e in ev:
+                    e["note"] = SUPPRESSED_NOTE
+            out.append(
+                RawFinding(
+                    "security",
+                    sev_override or meta.severity,
+                    title,
+                    desc,
+                    meta.fix,
+                    rule_id,
+                    ev,
+                    "S" if n < 5 else "M",
+                    confidence=0.8,
+                )
             )
-        )
     return out

@@ -93,6 +93,22 @@ def score(findings: list[RawFinding], analysed: set[str]) -> tuple[dict[str, obj
     return scores, (round(sum(vals) / len(vals), 1) if vals else None)
 
 
+def score_coverage(analysed: set[str]) -> dict[str, object]:
+    """How much of the review the overall score covers: it is the mean of the analysed areas only."""
+    n = len([a for a in AREAS if a in analysed])
+    return {"analysed": n, "total": len(AREAS), "percent": round(100 * n / len(AREAS))}
+
+
+def engineering_suggestions(profile: dict, existing: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Deterministic engineering considerations implied by the requirements, as suggestions (not findings)."""
+    seen = {str(s.get("title", "")).lower() for s in existing}
+    return [
+        {"title": e["title"], "kind": "enhance", "why": e["why"], "effort": None, "origin": "requirements"}
+        for e in profile.get("requirements_engineering") or []
+        if isinstance(e, dict) and str(e.get("title", "")).lower() not in seen
+    ]
+
+
 async def _set(org: uuid.UUID, review_id: uuid.UUID, **values: object) -> None:
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org, user=None, principal="system:review")
@@ -169,9 +185,15 @@ def _retry_state(attempts: int, max_attempts: int, delays: tuple[float, ...], er
     return state
 
 
-def ai_areas(has_snapshot: bool) -> set[str]:
-    base = {"requirements", "architecture", "cloud", "features", "cost"}
-    return base | {"performance"} if has_snapshot else base
+def ai_areas(has_snapshot: bool, ai_findings: list[RawFinding] | None = None) -> set[str]:
+    """Areas the AI pass actually analysed. With code, the AI reviews architecture, cloud, cost and
+    performance; without code (requirements only) an area counts only if the AI reported on it, so a
+    requirements-only review never shows an untouched architecture/cost area as 100. Requirements are
+    analysed only when a requirements document exists (the deterministic scan adds that area), and
+    features only when the AI produced feature findings or suggestions."""
+    reported = {f.area for f in ai_findings or []}
+    base = {"architecture", "cloud", "cost", "performance"} if has_snapshot else set()
+    return base | (reported & {"architecture", "cloud", "cost", "performance", "features"})
 
 
 async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> bool:
@@ -186,9 +208,14 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
     analysed: set[str] = set()
     coverage: dict[str, object] = {}
     profile: dict[str, object] = {}
+    nfrs: list[dict[str, object]] = []
+    engineering: dict[str, dict[str, str]] = {}
     for name, text in reqs:
         found += requirements.scan(name, text)
         analysed.add("requirements")
+        nfrs += requirements.extract_nfrs(name, text)
+        for e in requirements.engineering_considerations(text):
+            engineering.setdefault(e["key"], e)
     if snap is not None:
         await _set(org_id, review_id, stage="static analysis")
         profile = await asyncio.to_thread(inventory.profile, snap)
@@ -231,6 +258,10 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
             log.exception("cloud scan failed for review %s", review_id)
             coverage["cloud"] = {"checked": False, "reason": f"cloud scan error ({type(exc).__name__})"}
 
+    if nfrs:
+        profile["requirements_nfr"] = nfrs
+    if engineering:
+        profile["requirements_engineering"] = list(engineering.values())
     mapping: list[dict[str, object]] = []
     if snap is not None or reqs:
         graph_cur = profile.get("current_architecture") if isinstance(profile.get("current_architecture"), dict) else {}
@@ -259,7 +290,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         try:
             ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud, mapping)
             found += ai_findings
-            analysed |= ai_areas(snap is not None)
+            analysed |= ai_areas(snap is not None, ai_findings)
             coverage["ai"] = {"used": True, "model": model, "dropped_ai": extra.pop("dropped_ai", None) or {}}
             cloud_retry = extra.pop("cloud_retry", None)
             if extra.get("partial"):
@@ -291,8 +322,10 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
     tf = profile.get("terraform") if isinstance(profile.get("terraform"), dict) else {}
     found = dedup(found, {"tf-version-constraints"} if tf.get("version_constraints") else set())
     found, suggestions = postprocess(found, snap)
+    suggestions += engineering_suggestions(profile, suggestions)
     if suggestions:
         profile["suggestions"] = suggestions
+    coverage["score_coverage"] = score_coverage(analysed)
 
     scores, overall = score(found, analysed)
     if extra:
@@ -593,10 +626,13 @@ async def _apply_ai_review(
         rows = (await s.execute(select(Finding).where(Finding.review_id == review_id))).scalars().all()
         coverage = dict(rv.coverage or {})
         profile = dict(rv.profile or {})
+        suggestions += engineering_suggestions(profile, suggestions)
         if suggestions:
             profile["suggestions"] = suggestions
         has_snapshot = bool(coverage.get("files_analysed"))
-        analysed = {a for a in AREAS if a not in (coverage.get("not_analysed") or [])} | ai_areas(has_snapshot)
+        analysed = {a for a in AREAS if a not in (coverage.get("not_analysed") or [])} | ai_areas(
+            has_snapshot, ai_findings
+        )
         all_findings = [
             RawFinding(
                 f.area,
@@ -629,6 +665,7 @@ async def _apply_ai_review(
             ai_cov["cloud_retry"] = {"pending": False, "succeeded": not partial, "attempts": 0, "max_attempts": 0}
         coverage["ai"] = ai_cov
         coverage["not_analysed"] = [a for a in AREAS if a not in analysed]
+        coverage["score_coverage"] = score_coverage(analysed)
         profile["ai"] = {k: v for k, v in extra.items() if k != "summary"}
         rv.profile, rv.coverage, rv.scores, rv.overall_score = profile, coverage, scores, overall
         if extra.get("summary"):

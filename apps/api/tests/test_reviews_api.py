@@ -59,7 +59,7 @@ async def test_review_end_to_end(client, make_user):
     arch = rv["profile"]["current_architecture"]  # static graph, persisted in the profile
     assert arch["nodes"] and all(n["evidence"] for n in arch["nodes"])
     targets = rv["profile"]["target_architectures"]
-    assert targets["current_mermaid"].startswith("flowchart") and {"aws", "azure", "gcp"} <= set(targets)
+    assert targets["current_mermaid"].startswith("flowchart") and {"aws", "azure", "gcp"} <= set(targets["clouds"])
     assert "architecture_narrative" not in rv["profile"]  # AI-only, absent without a provider
     assert "features" in rv["coverage"]["not_analysed"]
     assert rv["scores"]["features"] is None and rv["scores"]["security"] < 100

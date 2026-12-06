@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 
-from acf.domains.review.analyzers.base import RawFinding, Snapshot, line_of, snippet
+from acf.domains.review.analyzers.base import RawFinding, Snapshot, line_of, nonprod_reason, snippet
 
 # End-of-life majors as of 2026-12 (python.org devguide, nodejs.org release schedule).
 EOL = {"python": (3, 9), "node": (20,)}
@@ -116,6 +116,8 @@ def scan(snap: Snapshot) -> list[RawFinding]:
         hit("iac.tf-no-version-constraints", first.path, first.text or "", 0)
     for f in files:
         t = f.text or ""
+        if nonprod_reason(f.path, t):
+            continue  # dev containers, test fixtures, Helm hooks and migrations are not production infra
         base = posixpath.basename(f.path).lower()
         if base.startswith("dockerfile"):
             froms, root_at = _dockerfile_stages(t)
@@ -171,7 +173,8 @@ def scan(snap: Snapshot) -> list[RawFinding]:
                 at = start + doc.index("containers:")
                 if "resources:" not in doc:
                     hit("iac.k8s-no-limits", f.path, t, at)
-                if not re.search(r"(readiness|liveness|startup)Probe", doc):
+                run_to_completion = re.search(r"(?m)^\s*kind:\s*(Job|CronJob)\b", doc)
+                if not run_to_completion and not re.search(r"(readiness|liveness|startup)Probe", doc):
                     hit("iac.k8s-no-probes", f.path, t, at)
 
     meta = {

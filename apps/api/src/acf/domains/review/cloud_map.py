@@ -441,6 +441,8 @@ def current_service_name(node: dict) -> str | None:
 
 def existing_on(node: dict, cloud: str) -> bool:
     """True when the component is an IaC-declared resource that already runs on ``cloud``."""
+    if node.get("kind") == "ai" and node.get("ai_provider") == cloud:
+        return True
     return node.get("provider") == cloud and str(node.get("equivalence") or "") in IAC_EQUIVALENTS
 
 

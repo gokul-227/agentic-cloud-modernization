@@ -8,7 +8,7 @@ import posixpath
 import re
 from collections import defaultdict
 
-from acf.domains.review.analyzers.base import RawFinding, Snapshot
+from acf.domains.review.analyzers.base import RawFinding, Snapshot, leading_header_end, nonprod_reason
 
 CODE = {".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".kt", ".go", ".rb", ".php", ".cs", ".rs", ".vue"}
 BRANCHES = (ast.If, ast.For, ast.While, ast.Try, ast.With, ast.BoolOp, ast.IfExp, ast.comprehension, ast.Match)
@@ -32,7 +32,10 @@ def scan(snap: Snapshot) -> list[RawFinding]:
             if re.search(r"\b(TODO|FIXME|HACK|XXX)\b", ln):
                 todos.append({"type": "code", "path": f.path, "line": i, "snippet": ln.strip()[:160]})
         norm = [re.sub(r"\s+", " ", ln.strip()) for ln in lines]
-        for i in range(0, max(0, len(norm) - 8)):
+        # Licence / SPDX / copyright headers repeat verbatim in every file; they are not duplicated logic.
+        # Test/fixture/migration files repeat setup by design and are left out of duplication.
+        start = len(norm) if nonprod_reason(f.path) else leading_header_end(lines)
+        for i in range(start, max(0, len(norm) - 8)):
             block = norm[i : i + 8]
             if sum(len(x) for x in block) > 240:
                 windows[hashlib.sha1("\n".join(block).encode(), usedforsecurity=False).hexdigest()].append(

@@ -13,6 +13,7 @@ from acf.domains.review import ai, gateway
 from acf.domains.review.analyzers.base import load_zip
 from acf.domains.review.analyzers.inventory import profile
 from acf.domains.review.gateway import NoModelAvailable
+from acf.domains.review.models import AREAS
 from tests.test_review_analyzers import make_zip
 
 
@@ -244,7 +245,10 @@ async def test_failed_summary_call_is_retried_in_background(client, make_user, m
     assert rv["summary"] == "A shop for things." and cov["used"] is True
     assert cov["cloud_retry"]["pending"] is False
     assert rv["profile"]["ai"]["recommended_cloud"] == "gcp"
-    assert "features" not in rv["coverage"]["not_analysed"]
+    # The AI returned no feature findings or suggestions: features stay "not analysed" (null, not 100).
+    assert "requirements" not in rv["coverage"]["not_analysed"] and "features" in rv["coverage"]["not_analysed"]
+    assert rv["scores"]["features"] is None and rv["scores"]["architecture"] is None
+    assert rv["coverage"]["score_coverage"]["analysed"] == len(AREAS) - len(rv["coverage"]["not_analysed"])
 
 
 async def test_pending_summary_retry_is_resumed_on_startup(client, make_user, monkeypatch):

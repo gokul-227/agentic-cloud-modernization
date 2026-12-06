@@ -418,3 +418,91 @@ def plausible_secret(name: str, value: str) -> bool:
     if _PASSWORD_NAME.search(name):
         return True
     return shannon_entropy(value) >= min(3.0, 0.85 * math.log2(max(len(value), 2)))
+
+
+# --- non-production files and suppression annotations ------------------------------------------------
+# Test code, fixtures, dev containers, Helm test hooks and migrations ship test keys, throwaway passwords
+# and one-off loops by design; rules skip them or report them at info.
+NONPROD_PATH = re.compile(
+    r"(?i)(^|/)(tests?|__tests__|spec|specs|fixtures?|testdata|test[-_]data|e2e|cypress|mocks?|\.devcontainer"
+    r"|migrations?|alembic/versions|db/migrate)/"
+    r"|\.(test|spec)\.\w+$|_test\.(go|py|rb|exs?)$|(^|/)test_\w+\.py$|_spec\.rb$"
+    r"|(?-i:(Test|Tests|IT))\.(java|kt|cs)$"
+)
+_MIGRATION_PATH = re.compile(r"(?i)(^|/)(migrations?|alembic/versions|db/migrate)/")
+HELM_HOOK = re.compile(r"""(?m)["']?helm\.sh/hook["']?\s*:""")
+SUPPRESS_ANNOTATION = re.compile(r"//\s*nolint(?::[\w,]*gosec|\b(?!:))|#\s*nosec\b|//\s*#?nosec\b|NOSONAR")
+SUPPRESSED_NOTE = "suppressed by annotation"
+
+
+def nonprod_reason(path: str, text: str | None = None) -> str | None:
+    """Why a file is non-production (tests/fixtures, dev container, migration, Helm hook/test Job), or None."""
+    if NONPROD_PATH.search(path):
+        if ".devcontainer/" in path.lower():
+            return "devcontainer"
+        if _MIGRATION_PATH.search(path):
+            return "migration"
+        return "test"
+    if re.search(r"(?i)(^|/)templates/hooks/", path) or (
+        text and path.endswith((".yml", ".yaml", ".tpl")) and HELM_HOOK.search(text)
+    ):
+        return "helm-hook"  # short-lived install/upgrade/test Jobs
+    return None
+
+
+def suppressed_at(text: str, line: int) -> bool:
+    """True when the line, or the line just above it, carries a //nolint:gosec, # nosec or NOSONAR marker."""
+    lines = text.splitlines()
+    return any(0 < n <= len(lines) and SUPPRESS_ANNOTATION.search(lines[n - 1]) for n in (line, line - 1))
+
+
+# --- licence headers ---------------------------------------------------------------------------------
+_COMMENT_LINE = re.compile(r"^\s*(//|#|/\*|\*|<!--|-->|--|;;)|^\s*$")
+
+
+def leading_header_end(lines: list[str]) -> int:
+    """Number of leading lines forming a comment/licence header (blank lines, //, #, /* ... */, SPDX).
+    Returns 0 when the file starts with code."""
+    i, in_block = 0, False
+    while i < len(lines):
+        s = lines[i].strip()
+        if in_block:
+            in_block = "*/" not in s and "-->" not in s
+        elif s.startswith(("/*", "<!--")):
+            in_block = "*/" not in s[2:] and "-->" not in s[4:]
+        elif not _COMMENT_LINE.match(lines[i]):
+            break
+        i += 1
+    return i
+
+
+# --- .env files --------------------------------------------------------------------------------------
+_ENV_SECRET_NAME = re.compile(
+    r"(?i)secret|passw(?:or)?d|pwd|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credential"
+    r"|conn(?:ection)?[_-]?str|signing[_-]?key"
+)
+_ENV_LINE = re.compile(r"""^\s*(?:export\s+)?(?P<key>[A-Za-z_][\w.-]*)\s*=\s*(?P<val>.*?)\s*$""")
+_URL_PASSWORD = re.compile(r"://[^/\s:@]+:(?P<pw>[^@\s/]+)@")
+
+
+def env_file_has_secrets(text: str) -> bool:
+    """True when a dotenv file assigns a plausible secret to a secret-looking key, or embeds a password in a
+    URL. Files holding only plain settings (TIMES=10, PORT=8080, empty values) return False.
+    Intended for architecture.py's arch.env-committed rule."""
+    for raw in text.splitlines():
+        m = _ENV_LINE.match(raw)
+        if not m or raw.lstrip().startswith("#"):
+            continue
+        key, val = m.group("key"), m.group("val")
+        if len(val) >= 2 and val[0] in "\"'" and val.endswith(val[0]):
+            val = val[1:-1]
+        else:
+            val = val.split(" #", 1)[0].strip()
+        if not val:
+            continue
+        url = _URL_PASSWORD.search(val)
+        if url and plausible_secret("password", url.group("pw")):
+            return True
+        if _ENV_SECRET_NAME.search(key) and len(val) >= 6 and plausible_secret(key, val):
+            return True
+    return False

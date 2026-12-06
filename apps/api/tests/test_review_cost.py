@@ -95,7 +95,7 @@ def test_links_n_plus_one_and_annotates_targets():
     assert any(f.rule_id == "cost.n-plus-one" for f in found)
     targets = target_architectures(graph, {"has_kubernetes": True})
     cost.annotate_targets(targets)
-    rows = targets["aws"]["rows"]
+    rows = targets["clouds"]["aws"]["rows"]
     assert rows
     assert all(row.get("pricing") or row["kind"] == "external" for row in rows)
     assert "Savings Plans" in cost.PRICING["compute"]["aws"]

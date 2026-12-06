@@ -255,14 +255,14 @@ def test_classify_and_unknown():
 def test_cross_cloud_equivalents():
     g = graph_of(TERRAFORM)
     t = cloud_map.target_architectures(g, {})
-    rows = {r["name"]: r for r in t["aws"]["rows"]}
-    assert rows["orders"]["service"] == "current: Amazon DynamoDB"
-    azure = {r["name"]: r for r in t["azure"]["rows"]}
-    gcp = {r["name"]: r for r in t["gcp"]["rows"]}
+    rows = {r["name"]: r for r in t["clouds"]["aws"]["rows"]}
+    assert rows["orders"]["service"] == "Amazon DynamoDB" and rows["orders"]["existing"] is True
+    azure = {r["name"]: r for r in t["clouds"]["azure"]["rows"]}
+    gcp = {r["name"]: r for r in t["clouds"]["gcp"]["rows"]}
     assert azure["orders"]["service"] == "Azure Cosmos DB" and gcp["orders"]["service"].startswith("Firestore")
     assert azure["api"]["service"] == "Azure Functions" and gcp["cdn"]["service"] == "Cloud CDN"
     assert gcp["www"]["service"] == "Cloud DNS" and azure["db"]["service"] == "Azure Key Vault"
     bicep = cloud_map.target_architectures(graph_of(BICEP), {})
-    assert {r["name"]: r for r in bicep["azure"]["rows"]}["kv"]["service"] == "current: Azure Key Vault"
-    assert {r["name"]: r for r in bicep["aws"]["rows"]}["kv"]["service"] == "AWS Secrets Manager"
-    assert "flowchart LR" in t["gcp"]["mermaid"]
+    assert {r["name"]: r for r in bicep["clouds"]["azure"]["rows"]}["kv"]["service"] == "Azure Key Vault"
+    assert {r["name"]: r for r in bicep["clouds"]["aws"]["rows"]}["kv"]["service"] == "AWS Secrets Manager"
+    assert "flowchart LR" in t["clouds"]["gcp"]["mermaid"]
