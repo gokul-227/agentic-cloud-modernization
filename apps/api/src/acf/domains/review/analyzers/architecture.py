@@ -721,6 +721,9 @@ def extract(snap: Snapshot) -> dict[str, Any]:
     _dependencies(g, snap)
     _env_files(g, snap, env_refs)
     _frontend_edges(g)
+    from acf.domains.review.analyzers import arch_code  # local import: arch_code imports this module
+
+    arch_code.enrich(g, snap)
     # Without any app component the data nodes have nothing to attach to; keep them but note it.
     return g.out()
 
