@@ -62,10 +62,8 @@ def test_recommendations_differ_by_stack_not_always_aws():
     reco = cloud_reco.recommend({}, {}, None, reqs, None)
     assert reco["recommended"] == "azure"
     assert {"skills.azure", "req.microsoft365"} <= {s["id"] for s in reco["ranked"][0]["signals"]}
-    assert not any(
-        s["id"] == "skills.gcp" for r in cloud_reco.recommend({}, {}, None, [("r", "no GCP experience")], None)["ranked"]
-        for s in r["signals"]
-    )  # fmt: skip
+    negated = cloud_reco.recommend({}, {}, None, [("r", "no GCP experience")], None)
+    assert not any(s["id"] == "skills.gcp" for r in negated["ranked"] for s in r["signals"])
 
 
 def test_ci_and_sdk_investment_signals():

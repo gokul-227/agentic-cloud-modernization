@@ -78,14 +78,15 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
             onClick={() => setTab(k)}
             className={clsx("-mb-px border-b-2 px-3 py-2 text-sm", tab === k ? "border-brand-600 font-semibold" : "border-transparent text-slate-500")}
           >
-            {k === "current" ? "Current" : `Target: ${CLOUD_NAME[k]}`}
+            {k === "current" ? (view.proposed ? "Proposed (from requirements)" : "Current") : `Target: ${CLOUD_NAME[k]}`}
           </button>
         ))}
       </div>
 
       {tab === "current" ? (
         <div className="space-y-4">
-          {currentChart && <MermaidDiagram chart={currentChart} label="Current architecture diagram" />}
+          {view.proposed && <p className="text-sm text-slate-600 dark:text-slate-400">No source code was provided: these components are proposed from the requirement text by rules, not detected.</p>}
+          {currentChart && <MermaidDiagram chart={currentChart} label={view.proposed ? "Proposed architecture diagram" : "Current architecture diagram"} />}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="text-slate-500">
@@ -170,16 +171,17 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
               </thead>
               <tbody>
                 {target.rows.map((r) => {
-                  const svc = existingResource(r.service);
+                  const svc = existingResource(r.service, r.existing);
                   return (
                   <tr key={r.component} className={clsx("border-t border-slate-100 align-top dark:border-slate-800", svc.existing && "bg-emerald-50/50 dark:bg-emerald-950/30")}>
                     <td className="py-1 pr-3 font-medium">
                       {r.name}
                       <div className="mt-0.5"><KindBadge kind={r.kind} /></div>
                     </td>
-                    <td className="py-1 pr-3">{r.current}</td>
+                    <td className="py-1 pr-3">{r.current ?? <span className="text-slate-400">new</span>}</td>
                     <td className="py-1 pr-3">
                       {svc.existing && <Badge tone="green">Existing resource</Badge>} {svc.service}
+                      {r.note && <div className="mt-0.5 text-slate-500">{r.note}</div>}
                     </td>
                     <td className="py-1 pr-3">{STRATEGY_LABEL[r.strategy] ?? r.strategy}</td>
                     <td className="py-1 pr-3">

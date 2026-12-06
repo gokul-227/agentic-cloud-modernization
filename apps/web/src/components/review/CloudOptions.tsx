@@ -3,7 +3,7 @@
 import clsx from "clsx";
 import { useState } from "react";
 import { Badge, Card } from "@/components/ui";
-import { CLOUD_KEYS, CLOUD_NAME, COST_LABEL, recommendationCopy, type CloudKey, type CloudOption, type CloudView } from "@/lib/cloudOptions";
+import { CLOUD_KEYS, CLOUD_NAME, COST_LABEL, recommendationCopy, type CloudKey, type CloudOption, type CloudView, type Ranking } from "@/lib/cloudOptions";
 
 function List({ title, items }: { title: string; items?: string[] }) {
   if (!items?.length) return null;
@@ -51,10 +51,44 @@ function OptionBody({ o }: { o: CloudOption }) {
   );
 }
 
+function RankingPanel({ ranking, showCosts }: { ranking: Ranking; showCosts: boolean }) {
+  return (
+    <details className="mb-4 rounded-md border border-slate-200 p-3 text-sm dark:border-slate-800" open={showCosts}>
+      <summary className="cursor-pointer font-semibold">
+        Evidence ranking (rule-based{ranking.confidence ? `, ${ranking.confidence} confidence` : ""})
+      </summary>
+      <ol className="mt-2 space-y-2">
+        {ranking.ranked.map((r) => (
+          <li key={r.cloud}>
+            <div className="font-medium">
+              {CLOUD_NAME[r.cloud]} <span className="text-slate-500">score {r.score}</span>
+              {ranking.invested.includes(r.cloud) && <Badge tone="brand">Existing investment</Badge>}
+              {showCosts && ranking.costs[r.cloud] && (
+                <Badge tone={ranking.costs[r.cloud]!.level === "lower" ? "green" : ranking.costs[r.cloud]!.level === "higher" ? "amber" : "slate"}>
+                  {COST_LABEL[ranking.costs[r.cloud]!.level]}
+                </Badge>
+              )}
+            </div>
+            {r.signals.length ? (
+              <ul className="list-disc pl-5 text-slate-600 dark:text-slate-400">
+                {r.signals.map((s) => <li key={s.id}>{s.detail}</li>)}
+              </ul>
+            ) : (
+              <p className="text-slate-500">No signals.</p>
+            )}
+            {showCosts && ranking.costs[r.cloud]?.reasoning && <p className="text-xs text-slate-500">{ranking.costs[r.cloud]!.reasoning}</p>}
+          </li>
+        ))}
+      </ol>
+      {!!ranking.notes.length && <ul className="mt-2 list-disc pl-5 text-xs text-slate-500">{ranking.notes.map((n, i) => <li key={i}>{n}</li>)}</ul>}
+    </details>
+  );
+}
+
 export function CloudOptions({ view, aiReason }: { view: CloudView; aiReason?: string | null }) {
   const [tab, setTab] = useState<CloudKey>(view.initial);
   const hasOptions = Object.keys(view.options).length > 0;
-  if (!hasOptions && !view.legacy && !view.mapping.length) return null;
+  if (!hasOptions && !view.legacy && !view.mapping.length && !view.ranking) return null;
   const current = view.options[tab];
   const copy = recommendationCopy(view);
   return (
@@ -69,6 +103,7 @@ export function CloudOptions({ view, aiReason }: { view: CloudView; aiReason?: s
               {copy.note && <p className="text-slate-600 dark:text-slate-400">{copy.note}</p>}
             </div>
           )}
+          {view.ranking && <RankingPanel ranking={view.ranking} showCosts={false} />}
           <div role="tablist" aria-label="Cloud provider" className="mb-4 flex gap-1 border-b border-slate-200 dark:border-slate-800">
             {CLOUD_KEYS.map((k) => (
               <button
@@ -89,7 +124,7 @@ export function CloudOptions({ view, aiReason }: { view: CloudView; aiReason?: s
           </div>
           {current ? <OptionBody o={current} /> : <p className="text-sm text-slate-500">No proposal for {CLOUD_NAME[tab]} in this review.</p>}
           <p className="mt-3 text-xs text-slate-500">
-            AI-generated proposal. Costs are relative guidance only, not quotes. Validate with your architects before acting on it.
+            AI-generated proposal{view.ranking ? "; the recommended cloud and relative cost levels are checked against the rule-based ranking" : ""}. Costs are relative guidance only, not quotes. Validate with your architects before acting on it.
           </p>
         </>
       ) : view.legacy ? (
@@ -99,9 +134,17 @@ export function CloudOptions({ view, aiReason }: { view: CloudView; aiReason?: s
           <p className="mt-3 text-xs text-slate-500">AI-generated proposal. Validate with your architects before acting on it.</p>
         </>
       ) : (
-        <p className="mb-3 text-sm text-amber-600">
-          AI cloud proposals are not available for this review{aiReason ? `: ${aiReason}` : "."} The service mapping below is computed without AI.
-        </p>
+        <>
+          <p className="mb-3 text-sm text-amber-600">
+            AI cloud proposals are not available for this review{aiReason ? `: ${aiReason}` : "."} The ranking and service mapping below are computed without AI.
+          </p>
+          {copy && (
+            <p className="mb-3 text-sm">
+              <span className="font-semibold">{copy.heading}</span> {copy.reason ?? copy.note}
+            </p>
+          )}
+          {view.ranking && <RankingPanel ranking={view.ranking} showCosts />}
+        </>
       )}
       {!!view.mapping.length && (
         <div className="mt-6 overflow-x-auto">
