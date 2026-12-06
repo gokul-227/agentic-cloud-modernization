@@ -710,6 +710,9 @@ def extract(snap: Snapshot) -> dict[str, Any]:
     env_refs: list[tuple[str, str, str]] = []
     _compose(g, snap, env_refs)
     _kubernetes(g, snap, env_refs)
+    from acf.domains.review.analyzers import arch_helm  # local import: arch_helm reuses helpers from here
+
+    arch_helm.extract_into(g, snap, env_refs)
     _serverless(g, snap)
     _procfile(g, snap)
     _workspaces(g, snap)
@@ -880,4 +883,7 @@ def gaps(graph: dict[str, Any], snap: Snapshot) -> list[RawFinding]:
                 "M",
             )
         )
+    from acf.domains.review.analyzers import arch_helm
+
+    out += arch_helm.gaps(graph, snap, out)
     return out
