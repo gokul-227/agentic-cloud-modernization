@@ -56,6 +56,11 @@ async def test_review_end_to_end(client, make_user):
     assert rv["coverage"]["ai"]["used"] is False  # no provider configured in tests: reported, not faked
     mapping = rv["profile"]["cloud_mapping"]  # deterministic, rendered even without AI
     assert mapping["source"] == "deterministic" and all({"aws", "azure", "gcp"} <= set(r) for r in mapping["rows"])
+    arch = rv["profile"]["current_architecture"]  # static graph, persisted in the profile
+    assert arch["nodes"] and all(n["evidence"] for n in arch["nodes"])
+    targets = rv["profile"]["target_architectures"]
+    assert targets["current_mermaid"].startswith("flowchart") and {"aws", "azure", "gcp"} <= set(targets)
+    assert "architecture_narrative" not in rv["profile"]  # AI-only, absent without a provider
     assert "features" in rv["coverage"]["not_analysed"]
     assert rv["scores"]["features"] is None and rv["scores"]["security"] < 100
     assert rv["finding_counts"]["critical"] >= 1

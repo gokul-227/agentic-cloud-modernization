@@ -11,7 +11,7 @@ import re
 
 from acf.config import Settings
 from acf.domains.review.analyzers.base import RawFinding, Snapshot
-from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, mapping_digest
+from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, graph_digest, mapping_digest
 from acf.domains.review.gateway import NoModelAvailable, complete_json
 from acf.domains.review.models import AREAS, SEVERITIES
 
@@ -169,6 +169,59 @@ def cloud_digest(
     if rel:
         parts.append("Relevant findings: " + "; ".join(f"[{f.severity}] {f.title}" for f in rel))
     return "\n\n".join(parts)[:6000]
+
+
+ARCH_SYSTEM = """You are a principal cloud architect planning a migration of the customer's CURRENT
+architecture (given as a component graph: id | kind | tech, then edges) to managed cloud services.
+Return ONLY a JSON object:
+{"phases": [{"name": str, "components": [{"id": component id from the graph, "strategy":
+"rehost"|"replatform"|"refactor"|"retain"|"retire", "why": str (1 sentence)}]}] (2-4 phases, in order),
+ "risks": [str] (max 5), "rationale": str (2-4 sentences)}
+Rules: use ONLY component ids that appear in the graph; never state prices, currency amounts or
+percentages; data stores usually move before or with the services that use them."""
+STRATEGIES = ("rehost", "replatform", "refactor", "retain", "retire")
+
+
+class InvalidNarrative(ValueError):
+    pass
+
+
+def validate_narrative(data: dict, graph: dict) -> dict:
+    """Keep only phases/components that reference components in the graph. Raises when nothing is left."""
+    known = {str(n["id"]) for n in graph.get("nodes") or []}
+    phases = []
+    for p in (data.get("phases") if isinstance(data.get("phases"), list) else [])[:4]:
+        if not isinstance(p, dict):
+            continue
+        comps = []
+        for c in (p.get("components") if isinstance(p.get("components"), list) else [])[:20]:
+            if not isinstance(c, dict) or str(c.get("id")) not in known:
+                continue  # unknown component: dropped as unsupported
+            strategy = str(c.get("strategy") or "").lower()
+            comps.append(
+                {
+                    "id": str(c["id"]),
+                    "strategy": strategy if strategy in STRATEGIES else "replatform",
+                    "why": _clean(c.get("why"), 300),
+                }
+            )
+        if comps:
+            phases.append({"name": _clean(p.get("name"), 120) or f"Phase {len(phases) + 1}", "components": comps})
+    if not phases:
+        raise InvalidNarrative("no phases reference known components")
+    # Free-text risks may mention a component id that is not in the graph; drop such sentences.
+    ids_like = re.compile(r"`([a-z0-9_]+)`")
+    risks = [r for r in _strs(data.get("risks"), 5) if all(m in known for m in ids_like.findall(r))]
+    return {"origin": "ai", "phases": phases, "risks": risks, "rationale": _clean(data.get("rationale"))}
+
+
+async def architecture_narrative(settings: Settings, graph: dict) -> dict:
+    """Third, small AI call: migration phases, risks and rationale over the compact graph only."""
+    text = graph_digest(graph)
+    if not text:
+        raise InvalidNarrative("empty architecture graph")
+    data, model = await complete_json(settings, ARCH_SYSTEM, text, max_tokens=1200)
+    return {**validate_narrative(data, graph), "model": model}
 
 
 def rate_limited(exc: BaseException) -> bool:

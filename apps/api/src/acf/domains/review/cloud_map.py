@@ -171,3 +171,164 @@ def mapping_digest(rows: list[dict[str, object]]) -> str:
     return "\n".join(
         f"- {r['capability']} ({r['basis']}): AWS={r['aws']} | Azure={r['azure']} | GCP={r['gcp']}" for r in rows
     )
+
+
+# --- component-level target architecture ------------------------------------------------------
+# Extra managed-service rows used only for component mapping (current architecture graph nodes).
+COMPONENT_SERVICES: dict[str, dict[str, str]] = {
+    "function": {"aws": "AWS Lambda", "azure": "Azure Functions", "gcp": "Cloud Run functions"},
+    "cron": {
+        "aws": "Amazon EventBridge Scheduler + ECS task or Lambda",
+        "azure": "Azure Container Apps jobs (scheduled)",
+        "gcp": "Cloud Scheduler + Cloud Run jobs",
+    },
+    "worker": {
+        "aws": "Amazon ECS on AWS Fargate (worker service)",
+        "azure": "Azure Container Apps (queue-scaled)",
+        "gcp": "Cloud Run worker pools (or GKE Autopilot)",
+    },
+    "ingress": {
+        "aws": "Application Load Balancer / Amazon API Gateway",
+        "azure": "Azure Front Door / Azure API Management",
+        "gcp": "Cloud Load Balancing / API Gateway",
+    },
+    "Memcached": {
+        "aws": "Amazon ElastiCache for Memcached",
+        "azure": "Azure Cache for Redis (replaces Memcached)",
+        "gcp": "Memorystore for Memcached",
+    },
+    "RabbitMQ": {
+        "aws": "Amazon MQ for RabbitMQ (or Amazon SQS)",
+        "azure": "Azure Service Bus",
+        "gcp": "Pub/Sub",
+    },
+    "Kafka": {
+        "aws": "Amazon MSK",
+        "azure": "Azure Event Hubs (Kafka endpoint)",
+        "gcp": "Google Cloud Managed Service for Apache Kafka",
+    },
+    "SQS": {"aws": "Amazon SQS", "azure": "Azure Service Bus queues", "gcp": "Pub/Sub"},
+    "SNS": {"aws": "Amazon SNS", "azure": "Azure Service Bus topics / Event Grid", "gcp": "Pub/Sub topics"},
+    "NATS": {
+        "aws": "NATS on Amazon EKS (no first-party managed NATS)",
+        "azure": "NATS on AKS (no first-party managed NATS)",
+        "gcp": "NATS on GKE (no first-party managed NATS)",
+    },
+    "SQLite": {
+        "aws": "Amazon RDS for PostgreSQL (replaces local SQLite file)",
+        "azure": "Azure Database for PostgreSQL Flexible Server (replaces SQLite)",
+        "gcp": "Cloud SQL for PostgreSQL (replaces SQLite)",
+    },
+    "Relational database (RDS)": {
+        "aws": "Amazon RDS / Aurora",
+        "azure": "Azure Database for PostgreSQL / MySQL Flexible Server",
+        "gcp": "Cloud SQL",
+    },
+}
+# Deterministic default strategy per kind; the AI narrative may refine it per component.
+DEFAULT_STRATEGY = {
+    "service": "replatform",
+    "frontend": "replatform",
+    "worker": "replatform",
+    "function": "rehost",
+    "cron": "replatform",
+    "database": "replatform",
+    "cache": "replatform",
+    "queue": "replatform",
+    "search": "replatform",
+    "storage": "replatform",
+    "ingress": "replatform",
+    "external": "retain",
+}
+
+
+def component_service(node: dict, cloud: str, kubernetes: bool = False) -> str:
+    kind, tech = str(node.get("kind")), str(node.get("tech"))
+    if kind == "external":
+        return f"Keep {node.get('name')} (SaaS); store its credentials in {SERVICES['secrets'][1][cloud]}"
+    if tech in COMPONENT_SERVICES:
+        return COMPONENT_SERVICES[tech][cloud]
+    if tech in SERVICES:
+        return SERVICES[tech][1][cloud]
+    by_kind = {
+        "cache": "Redis",
+        "queue": "queue",
+        "search": "Elasticsearch",
+        "storage": "object_storage",
+        "frontend": "cdn",
+    }
+    if kind in by_kind:
+        return SERVICES[by_kind[kind]][1][cloud]
+    if kind in COMPONENT_SERVICES:
+        return COMPONENT_SERVICES[kind][cloud]
+    return SERVICES["kubernetes" if kubernetes and kind == "service" else "containers"][1][cloud]
+
+
+_LABEL_BAD = re.compile(r"[\"<>{}\[\]()|#;`&]")
+SHAPES = {
+    "database": ('[("', '")]'),
+    "cache": ('[("', '")]'),
+    "storage": ('[("', '")]'),
+    "search": ('[("', '")]'),
+    "queue": ('>"', '"]'),
+    "external": ('{{"', '"}}'),
+    "ingress": ('(["', '"])'),
+    "function": ('[["', '"]]'),
+    "cron": ('[/"', '"/]'),
+}
+
+
+def _label(*parts: str) -> str:
+    return "<br/>".join(_LABEL_BAD.sub(" ", p).strip()[:48] for p in parts if p)
+
+
+def _mid(node_id: str) -> str:
+    return "n_" + re.sub(r"[^A-Za-z0-9_]", "_", node_id)
+
+
+def mermaid(graph: dict, cloud: str | None = None, kubernetes: bool = False) -> str:
+    """Mermaid flowchart for the current graph (cloud=None) or its target on one cloud. Generated in
+    code, never by AI. Declared edges are solid, inferred edges dotted."""
+    lines = ["flowchart LR"]
+    for n in graph.get("nodes") or []:
+        open_, close = SHAPES.get(str(n["kind"]), ('["', '"]'))
+        if cloud:
+            svc = component_service(n, cloud, kubernetes).split(" / ")[0].split(" (")[0].split(";")[0]
+            text = _label(str(n["name"]), svc)
+        else:
+            text = _label(str(n["name"]), str(n.get("tech") or ""))
+        lines.append(f"  {_mid(str(n['id']))}{open_}{text}{close}")
+    for e in graph.get("edges") or []:
+        arrow = "-->" if e.get("basis") == "declared" else "-.->"
+        kind = re.sub(r"[^a-z_]", "", str(e.get("kind")))
+        lines.append(f"  {_mid(str(e['source']))} {arrow}|{kind}| {_mid(str(e['target']))}")
+    return "\n".join(lines)
+
+
+def target_architectures(graph: dict, profile: dict) -> dict[str, object]:
+    """Per cloud: one row per current component with its managed service, plus Mermaid diagrams."""
+    k8s = bool(profile.get("has_kubernetes"))
+    out: dict[str, object] = {"source": "deterministic", "current_mermaid": mermaid(graph)}
+    for cloud in CLOUDS:
+        rows = [
+            {
+                "component": n["id"],
+                "name": n["name"],
+                "kind": n["kind"],
+                "current": n.get("tech"),
+                "service": component_service(n, cloud, k8s),
+                "strategy": DEFAULT_STRATEGY.get(str(n["kind"]), "replatform"),
+                "evidence": [ev["path"] for ev in (n.get("evidence") or [])][:4],
+            }
+            for n in graph.get("nodes") or []
+        ]
+        out[cloud] = {"cloud": CLOUD_LABEL[cloud], "rows": rows, "mermaid": mermaid(graph, cloud, k8s)}
+    return out
+
+
+def graph_digest(graph: dict, limit: int = 2500) -> str:
+    """Compact text form of the graph for the AI narrative call (no code, no env values)."""
+    lines = [f"{n['id']} | {n['kind']} | {n.get('tech')}" for n in graph.get("nodes") or []]
+    lines += [f"{e['source']} -> {e['target']} ({e['kind']})" for e in graph.get("edges") or []]
+    lines += [f"auth: {a['approach']}" for a in graph.get("auth") or []]
+    return "\n".join(lines)[:limit]

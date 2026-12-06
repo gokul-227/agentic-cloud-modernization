@@ -20,7 +20,15 @@ from acf.config import Settings, get_settings
 from acf.db import sessionmaker
 from acf.domains.integrations import cloud as cloud_connector
 from acf.domains.review import ai, cloud_map
-from acf.domains.review.analyzers import dependencies, infra, inventory, quality, requirements, security
+from acf.domains.review.analyzers import (
+    architecture,
+    dependencies,
+    infra,
+    inventory,
+    quality,
+    requirements,
+    security,
+)
 from acf.domains.review.analyzers.base import RawFinding, Snapshot, load_zip
 from acf.domains.review.gateway import NoModelAvailable, providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
@@ -131,6 +139,10 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         await _set(org_id, review_id, stage="static analysis")
         profile = await asyncio.to_thread(inventory.profile, snap)
         found += inventory.findings(profile)
+        graph = await asyncio.to_thread(architecture.extract, snap)
+        profile["current_architecture"] = graph
+        found += architecture.gaps(graph, snap)
+        profile["target_architectures"] = cloud_map.target_architectures(graph, profile)
         found += await asyncio.to_thread(security.scan, snap)
         found += await asyncio.to_thread(infra.scan, snap)
         found += await asyncio.to_thread(quality.scan, snap)
@@ -190,6 +202,12 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
                 }
         except NoModelAvailable as exc:
             coverage["ai"] = {"used": False, "reason": f"model providers failed: {exc}"}
+        graph_now = profile.get("current_architecture")
+        if isinstance(graph_now, dict) and graph_now.get("nodes") and coverage["ai"].get("used"):
+            try:
+                profile["architecture_narrative"] = await ai.architecture_narrative(settings, graph_now)
+            except (NoModelAvailable, ai.InvalidNarrative) as exc:
+                profile["architecture_narrative"] = {"origin": "ai", "unavailable": str(exc)[:300]}
     else:
         coverage["ai"] = {"used": False, "reason": "no model provider configured" if snap or reqs else "no sources"}
     coverage["not_analysed"] = [a for a in AREAS if a not in analysed]
