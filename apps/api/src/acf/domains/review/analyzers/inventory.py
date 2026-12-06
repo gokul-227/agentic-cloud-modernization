@@ -284,6 +284,10 @@ IAC_TOOL_PATHS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+DEPLOY_ONLY_IAC = {"Helm", "Kustomize"}  # workload deployment, not cloud resources
+COMPOSE_FILE = re.compile(r"(^|/)(docker-)?compose[\w.-]*\.ya?ml$")
+
+
 def iac_tools(paths: list[str]) -> list[str]:
     return sorted({tool for tool, pat in IAC_TOOL_PATHS for p in paths if pat.search(p)})
 
@@ -347,6 +351,7 @@ def profile(snap: Snapshot) -> dict[str, object]:
         "has_ci": has_ci(paths),
         "has_docker": any(posixpath.basename(p).lower().startswith("dockerfile") for p in paths),
         "has_iac": bool(iac),
+        "has_compose": any(COMPOSE_FILE.search(p) for p in paths),
         "iac_tools": iac,
         "has_kubernetes": any(
             re.search(r"^\s*kind:\s*(Deployment|StatefulSet|Service)\b", f.text or "", re.M)
@@ -436,7 +441,28 @@ def findings(prof: dict[str, object]) -> list[RawFinding]:
             "Add a pipeline that lints, tests and builds on every pull request before merge.",
             "S",
         )
-    if loc > 500 and not prof["has_iac"]:
+    # Kubernetes manifests, Helm, Kustomize and Compose describe the deployment as code (partial IaC): no
+    # "not defined as code" finding. With Kubernetes but no cloud IaC, the cloud resources around the
+    # cluster (managed database, networking) are still unprovisioned as code: one low finding.
+    tools = set(prof.get("iac_tools") or [])  # type: ignore[call-overload]
+    cloud_iac = bool(tools - DEPLOY_ONLY_IAC)
+    k8s = bool(prof.get("has_kubernetes")) or bool(tools & {"Helm", "Kustomize"})
+    compose = bool(prof.get("has_compose"))
+    if loc > 500 and k8s and not cloud_iac:
+        add(
+            "cloud",
+            "low",
+            "inv.no-cloud-iac",
+            "Cloud resources (DB, networking) not provisioned as code",
+            "The workloads are deployed with Kubernetes manifests"
+            + (" / Helm / Kustomize" if tools & {"Helm", "Kustomize"} else "")
+            + ", but no Terraform, Bicep, CloudFormation, CDK or Pulumi definitions were found for the cluster "
+            "itself, managed databases, networking or IAM.",
+            "Provision the cluster, managed data stores and networking with Terraform (multi-cloud) or the cloud's "
+            "native IaC, and keep the Kubernetes manifests for the workloads.",
+            "M",
+        )
+    elif loc > 500 and not prof["has_iac"] and not k8s and not compose:
         add(
             "cloud",
             "medium",

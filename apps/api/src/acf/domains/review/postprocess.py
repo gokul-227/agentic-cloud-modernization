@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from acf.domains.review.analyzers.base import _NEG, SEV_RANK, RawFinding, Snapshot
 
@@ -76,7 +77,7 @@ ISSUE_RULES: dict[str, tuple[str, ...]] = {
     "autoescape": ("flow.autoescape-off",),
     "db-backup": ("arch.no-db-backup",),
     "code-injection": ("flow.code-injection", "sec.eval"),
-    "iac-missing": ("inv.no-iac",),
+    "iac-missing": ("inv.no-iac", "inv.no-cloud-iac"),
     "debug-mode": ("sec.debug-on",),
     "unpinned-image": ("iac.docker-latest",),
     "replicas": ("arch.spof-replicas", "arch.helm-single-replica"),
@@ -301,6 +302,89 @@ def rollup_dependencies(findings: list[RawFinding]) -> list[RawFinding]:
     return [*findings[:i], parent, *findings[i:]]
 
 
+SUPPRESSED_SUFFIX = "-suppressed"
+# Non-production config: dev/local/docker/test profiles (as security_flow's flow.hardcoded-secret-dev tier) and
+# Spring profile files other than prod (application-mysql.properties, application-h2.yml, ...).
+NONPROD_CONFIG = re.compile(
+    r"(?i)(^|/)(?:docker-)?compose[\w.-]*\.ya?ml$|(^|/)\.devcontainer/|(^|/)(docker|local|dev)/"
+    r"|[._-](?:dev|development|local|docker|test|testing|ci)(?:\.[\w-]+)?\.(?:json|ya?ml|properties|config|env|toml|ini)$"
+    r"|(^|/)application-(?!prod\b|production\b|live\b)[\w-]+\.(?:properties|ya?ml)$"
+)
+SECRET_CLAIM = re.compile(
+    r"(?i)hard.?coded.{0,30}(secret|passw|credential|key|token)|plain.?text (secret|passw|credential)"
+)
+SPECULATIVE = re.compile(r"(?i)\b(may|might|could|possibly|potential(ly)?|likely|appears? to|seems? to)\b")
+
+
+def _issue(f: RawFinding) -> str | None:
+    """issue_of, also for annotation-suppressed analyzer variants (rule id ending in -suppressed)."""
+    if _suppressed(f):
+        return issue_of(replace(f, rule_id=f.rule_id.removesuffix(SUPPRESSED_SUFFIX)))
+    return issue_of(f)
+
+
+def _suppressed(f: RawFinding) -> bool:
+    return f.origin != "ai" and f.rule_id.endswith(SUPPRESSED_SUFFIX)
+
+
+def calibrate_ai_secrets(findings: list[RawFinding]) -> None:
+    """AI hard-coded-secret claims: at most low when every cited file is non-production config (consistent
+    with flow.hardcoded-secret-dev); speculative wording ("may", "potential") without a verified line is
+    marked needs_verification (info, out of the score)."""
+    for f in findings:
+        if f.origin != "ai" or f.rule_id == "ai.feature":
+            continue
+        if issue_of(f) not in ("hardcoded-secret", "cloud-token") and not SECRET_CLAIM.search(f.title):
+            continue
+        paths = [str(e["path"]) for e in f.evidence if e.get("path") and e.get("type") != AI_CONTEXT]
+        if paths and all(NONPROD_CONFIG.search(p) for p in paths) and SEV_RANK.get(f.severity, 0) > SEV_RANK["low"]:
+            f.severity = "low"
+        if needs_verification(f) or any(e.get("verified") for e in f.evidence):
+            continue
+        if SPECULATIVE.search(f"{f.title} {f.description}"):
+            f.evidence.append(
+                {
+                    "type": NEEDS_VERIFICATION,
+                    "claimed_severity": f.severity,
+                    "reason": "The AI hedged the claim and cited no line that shows a committed secret.",
+                }
+            )
+            f.severity = "info"
+
+
+def _collapse_suppressed(findings: list[RawFinding]) -> list[RawFinding]:
+    """Annotation-suppressed analyzer findings of the same issue class (pattern rule + flow rule on the same
+    lines) collapse into one, with an ``occurrences`` count of distinct locations."""
+    first: dict[str, RawFinding] = {}
+    out: list[RawFinding] = []
+    for f in findings:
+        issue = _issue(f) if _suppressed(f) else None
+        if issue is None:
+            out.append(f)
+            continue
+        keep = first.get(issue)
+        if keep is None:
+            first[issue] = f
+            out.append(f)
+            continue
+        seen = {(e.get("path"), e.get("line")) for e in keep.evidence if e.get("path")}
+        for e in f.evidence:
+            k = (e.get("path"), e.get("line"))
+            if e.get("path") and k in seen:
+                continue
+            if e.get("path"):
+                seen.add(k)
+            if len(keep.evidence) < MAX_EVIDENCE:
+                keep.evidence.append(e)
+        if f.rule_id.startswith("flow.") and not keep.rule_id.startswith("flow."):
+            keep.rule_id, keep.title, keep.description = f.rule_id, f.title, f.description
+    for keep in first.values():
+        locs = {(e.get("path"), e.get("line")) for e in keep.evidence if e.get("path") and e.get("type") == "code"}
+        keep.evidence = [e for e in keep.evidence if e.get("type") != "occurrences"]
+        keep.evidence.append({"type": "occurrences", "count": len(locs)})
+    return out
+
+
 def merge_cross_source(findings: list[RawFinding]) -> list[RawFinding]:
     """Fold duplicates into one finding each (order otherwise preserved).
 
@@ -309,7 +393,11 @@ def merge_cross_source(findings: list[RawFinding]) -> list[RawFinding]:
     same issue class (the analyzer finding with most overlapping evidence paths wins, so cross-area
     duplicates collapse into the analyzer's area; dependency claims fold into the dependency roll-up), or
     when the titles are near-identical (token Jaccard >= 0.6) in the same area or at an overlapping path.
-    Remaining AI findings with the same normalised title or issue class fold into the first of them."""
+    Remaining AI findings with the same normalised title or issue class fold into the first of them.
+    Annotation-suppressed analyzer duplicates collapse first, and an AI finding of a suppressed issue class
+    folds into the suppressed finding (it inherits the suppression) wherever it points."""
+    calibrate_ai_secrets(findings)
+    findings = _collapse_suppressed(findings)
     keep: list[RawFinding] = []
     by_title: dict[tuple[str, str], RawFinding] = {}
     by_issue: dict[str, list[RawFinding]] = {}
@@ -329,7 +417,7 @@ def merge_cross_source(findings: list[RawFinding]) -> list[RawFinding]:
                 dup.severity = f.severity
             continue
         by_title.setdefault(key, f)
-        issue = issue_of(f)
+        issue = _issue(f)
         if issue:
             by_issue.setdefault(issue, []).append(f)
         keep.append(f)
@@ -353,7 +441,7 @@ def merge_cross_source(findings: list[RawFinding]) -> list[RawFinding]:
         loose = not (issue in CODE_ISSUES and needs_verification(f))
         if target is None and issue and by_issue.get(issue):
             best = _pick(by_issue[issue], f)
-            target = best if loose or _paths(best) & _paths(f) else None
+            target = best if loose or _paths(best) & _paths(f) or _suppressed(best) else None
         if target is None and loose:
             near = [
                 r

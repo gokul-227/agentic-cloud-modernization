@@ -37,6 +37,7 @@ from acf.domains.review.analyzers.base import RawFinding, Snapshot, dedup, load_
 from acf.domains.review.gateway import NoModelAvailable, providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
 from acf.domains.review.postprocess import DEP_ROLLUP, needs_verification, postprocess
+from acf.domains.review.suggestions import merge_suggestions
 from acf.domains.workspace.models import Project
 
 log = logging.getLogger(__name__)
@@ -336,7 +337,9 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
     tf = profile.get("terraform") if isinstance(profile.get("terraform"), dict) else {}
     found = dedup(found, {"tf-version-constraints"} if tf.get("version_constraints") else set())
     found, suggestions = postprocess(found, snap)
-    suggestions += engineering_suggestions(profile, suggestions)
+    suggestions = merge_suggestions(
+        suggestions, engineering_suggestions(profile, suggestions), found, cloud if cloud in ai.CLOUDS else None
+    )
     if suggestions:
         profile["suggestions"] = suggestions
     coverage["score_coverage"] = score_coverage(analysed)
@@ -639,7 +642,12 @@ async def _apply_ai_review(
         rows = (await s.execute(select(Finding).where(Finding.review_id == review_id))).scalars().all()
         coverage = dict(rv.coverage or {})
         profile = dict(rv.profile or {})
-        suggestions += engineering_suggestions(profile, suggestions)
+        suggestions = merge_suggestions(
+            suggestions,
+            engineering_suggestions(profile, suggestions),
+            merged,
+            rv.target_cloud if rv.target_cloud in ai.CLOUDS else None,
+        )
         if suggestions:
             profile["suggestions"] = suggestions
         has_snapshot = bool(coverage.get("files_analysed"))
