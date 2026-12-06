@@ -493,7 +493,12 @@ def build_facts(profile: dict, snap: Snapshot | None = None) -> dict[str, object
         str(n["tech"]) for n in nodes if n.get("kind") in ("database", "cache", "search") and n.get("tech")
     }
     auth = {str(n["tech"]) for n in nodes if n.get("kind") in ("identity", "auth") and n.get("tech")}
+    tools |= {str(t) for t in profile.get("iac_tools") or [] if t}
     has_iac = bool(profile.get("has_iac")) or bool(tools)
+    fv = profile.get("framework_versions") if isinstance(profile.get("framework_versions"), dict) else {}
+    frameworks = [f"{k} {v}" if v else str(k) for k, v in list(fv.items())[:10]] or [
+        str(x) for x in (profile.get("frameworks") or [])[:10]
+    ]
     return {
         "iac": has_iac,
         "iac_tools": sorted(tools) or (["detected"] if has_iac else []),
@@ -507,6 +512,7 @@ def build_facts(profile: dict, snap: Snapshot | None = None) -> dict[str, object
         "languages": [str(x) for x in list(langs)[:8]],
         "datastores": sorted(datastores)[:12],
         "auth": sorted(auth)[:6],
+        "frameworks": frameworks,
     }
 
 
@@ -515,7 +521,7 @@ def facts_digest(facts: dict[str, object]) -> str:
     yes = [k for k in FACT_FLAGS if facts.get(k)]
     no = [k for k in FACT_FLAGS if not facts.get(k)]
     parts = [f"present: {', '.join(yes) or 'none'}", f"absent: {', '.join(no) or 'none'}"]
-    for k in ("iac_tools", "clouds", "languages", "datastores", "auth"):
+    for k in ("iac_tools", "clouds", "languages", "frameworks", "datastores", "auth"):
         v = facts.get(k)
         if isinstance(v, list) and v:
             parts.append(f"{k}: {', '.join(str(x) for x in v)}")

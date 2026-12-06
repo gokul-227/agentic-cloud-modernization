@@ -174,3 +174,14 @@ async def test_ai_review_applies_facts(monkeypatch):
     assert extra["summary"] == "A cart."
     dropped = extra["dropped_ai"]
     assert dropped["findings"] == 2 and dropped["suggestions"] == 1 and dropped["sentences"] == 1  # type: ignore[index]
+
+
+def test_facts_include_profile_iac_tools_and_framework_versions():
+    from acf.domains.review.postprocess import build_facts, facts_digest
+
+    facts = build_facts(
+        {"has_iac": True, "iac_tools": ["Helm", "Kustomize"], "framework_versions": {"Rails": "8.1.4.1"}}
+    )
+    assert facts["iac_tools"] == ["Helm", "Kustomize"]
+    d = facts_digest(facts)
+    assert "Helm" in d and "Rails 8.1.4.1" in d
