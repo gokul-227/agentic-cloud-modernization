@@ -6,6 +6,7 @@ import posixpath
 import re
 from collections import Counter
 
+from acf.domains.review.analyzers import dependencies
 from acf.domains.review.analyzers.base import LOCKFILES, RawFinding, Snapshot
 
 LANGS = {
@@ -36,24 +37,49 @@ LANGS = {
     ".cob": "COBOL",
     ".cbl": "COBOL",
 }
-FRAMEWORK_MARKERS = {
-    "django": "Django",
-    "flask": "Flask",
-    "fastapi": "FastAPI",
-    "express": "Express",
-    "next": "Next.js",
-    "react": "React",
-    "vue": "Vue",
-    "@angular/core": "Angular",
-    "nestjs": "NestJS",
-    "@nestjs/core": "NestJS",
-    "spring-boot": "Spring Boot",
-    "rails": "Rails",
-    "laravel/framework": "Laravel",
-    "gin-gonic/gin": "Gin",
-    "svelte": "Svelte",
-    "nuxt": "Nuxt",
-}
+# (framework label, ecosystem, regex over a declared package name (lower case)). Ecosystems: pypi, npm,
+# maven, nuget, go, gem, composer. The version comes from the lock file when present, else the manifest spec.
+FRAMEWORK_PACKAGES: list[tuple[str, str, str]] = [
+    ("Django", "pypi", r"^django$"),
+    ("Wagtail", "pypi", r"^wagtail$"),
+    ("Flask", "pypi", r"^flask$"),
+    ("FastAPI", "pypi", r"^fastapi$"),
+    ("Starlette", "pypi", r"^starlette$"),
+    ("SQLAlchemy", "pypi", r"^sqlalchemy$"),
+    ("Celery", "pypi", r"^celery$"),
+    ("Next.js", "npm", r"^next$"),
+    ("React", "npm", r"^react$"),
+    ("Vue", "npm", r"^vue$"),
+    ("Angular", "npm", r"^@angular/core$"),
+    ("Svelte", "npm", r"^svelte$"),
+    ("Nuxt", "npm", r"^nuxt$"),
+    ("Express", "npm", r"^express$"),
+    ("Fastify", "npm", r"^fastify$"),
+    ("NestJS", "npm", r"^@nestjs/core$"),
+    ("Koa", "npm", r"^koa$"),
+    ("Prisma", "npm", r"^(@prisma/client|prisma)$"),
+    ("TypeORM", "npm", r"^typeorm$"),
+    ("Sequelize", "npm", r"^sequelize$"),
+    ("Drizzle ORM", "npm", r"^drizzle-orm$"),
+    ("Mongoose", "npm", r"^mongoose$"),
+    ("Spring Boot", "maven", r"^org\.springframework\.boot:spring-boot[\w-]*$|^org\.springframework\.boot$"),
+    ("Spring Data JPA", "maven", r"^org\.springframework\.boot:spring-boot-starter-data-jpa$"),
+    ("Quarkus", "maven", r"^io\.quarkus[\w.]*:"),
+    ("Micronaut", "maven", r"^io\.micronaut[\w.]*:"),
+    ("ASP.NET Core", "nuget", r"^microsoft\.aspnetcore\.app$|^sdk:microsoft\.net\.sdk\.web$"),
+    ("Blazor", "nuget", r"^microsoft\.aspnetcore\.components\.webassembly$|^sdk:microsoft\.net\.sdk\.blazorwebassembly$"),
+    ("Entity Framework Core", "nuget", r"^microsoft\.entityframeworkcore(\.\w+)?$"),
+    ("Gin", "go", r"^github\.com/gin-gonic/gin$"),
+    ("chi", "go", r"^github\.com/go-chi/chi(/v\d+)?$"),
+    ("Echo", "go", r"^github\.com/labstack/echo(/v\d+)?$"),
+    ("Fiber", "go", r"^github\.com/gofiber/fiber(/v\d+)?$"),
+    ("Gorilla mux", "go", r"^github\.com/gorilla/mux$"),
+    ("gRPC", "go", r"^google\.golang\.org/grpc$"),
+    ("Rails", "gem", r"^rails$"),
+    ("Sinatra", "gem", r"^sinatra$"),
+    ("Laravel", "composer", r"^laravel/framework$"),
+    ("Symfony", "composer", r"^symfony/framework-bundle$"),
+]
 CLOUD_MARKERS = {
     "aws": [
         r"boto3",
@@ -185,7 +211,77 @@ def _manifests(snap: Snapshot) -> str:
         "Cargo.toml",
         "pipfile",
     )
-    return "\n".join((f.text or "") for f in snap.by_name(*names)).lower()
+    lower = {n.lower() for n in names}
+    return "\n".join(
+        (f.text or "")
+        for f in snap.text_files()
+        if posixpath.basename(f.path).lower() in lower
+        or dependencies.is_requirements(f.path)
+        or f.path.lower().endswith(".csproj")
+    ).lower()
+
+
+GO_NET_HTTP = re.compile(r"\bhttp\.(ListenAndServe(TLS)?|Server\s*\{)")
+
+
+def detect_frameworks(snap: Snapshot) -> tuple[list[str], dict[str, str]]:
+    """Frameworks and ORMs from declared packages in manifests and lock files (requirements, pyproject,
+    package.json, pom.xml, build.gradle, *.csproj PackageReference / Sdk, go.mod, Gemfile(.lock), composer).
+    Versions prefer a lock file's exact version over the version a manifest range names."""
+    decl = dependencies.declared(snap)
+    eco_of = {
+        dependencies.PYPI: "pypi",
+        dependencies.NPM: "npm",
+        dependencies.MAVEN: "maven",
+        dependencies.NUGET: "nuget",
+        dependencies.GO: "go",
+        dependencies.GEMS: "gem",
+        dependencies.PACKAGIST: "composer",
+    }
+    found: dict[str, tuple[bool, str]] = {}
+    for d in decl:
+        eco = eco_of.get(d.eco)
+        name = d.name.lower()
+        for label, feco, pat in FRAMEWORK_PACKAGES:
+            if feco != eco or not re.search(pat, name):
+                continue
+            best = found.get(label)
+            cand = (d.exact, d.version)
+            if best is None or (cand[1] and (not best[1] or (cand[0] and not best[0]))):
+                found[label] = cand
+    go_files = [f for f in snap.code_files() if f.path.endswith(".go") and not f.path.endswith("_test.go")]
+    if any('"net/http"' in (f.text or "") and GO_NET_HTTP.search(f.text or "") for f in go_files[:2000]):
+        found.setdefault("net/http", (False, ""))
+    versions = {k: v for k, (_exact, v) in found.items() if v}
+    return sorted(found), dict(sorted(versions.items()))
+
+
+# (tool, path pattern) for infrastructure / deployment as code.
+IAC_TOOL_PATHS: list[tuple[str, re.Pattern[str]]] = [
+    ("Terraform", re.compile(r"\.tf$|\.tf\.json$|(^|/)\.terraform\.lock\.hcl$")),
+    ("Bicep", re.compile(r"\.bicep$")),
+    ("CDK", re.compile(r"(^|/)cdk\.json$")),
+    ("Pulumi", re.compile(r"(^|/)Pulumi(\.[\w-]+)?\.ya?ml$")),
+    ("Serverless Framework", re.compile(r"(^|/)serverless\.ya?ml$")),
+    ("SAM", re.compile(r"(^|/)(template\.ya?ml|samconfig\.toml)$")),
+    ("CloudFormation", re.compile(r"cloudformation|\.cfn\.(ya?ml|json)$", re.I)),
+    ("Helm", re.compile(r"(^|/)Chart\.ya?ml$")),
+    ("Kustomize", re.compile(r"(^|/)kustomization\.ya?ml$")),
+]
+
+
+def iac_tools(paths: list[str]) -> list[str]:
+    return sorted({tool for tool, pat in IAC_TOOL_PATHS for p in paths if pat.search(p)})
+
+
+def merge_graph(prof: dict[str, object], graph: dict[str, object]) -> None:
+    """Fold the architecture graph's data stores (Compose / Kubernetes / IaC / code) into ``datastores``."""
+    nodes = graph.get("nodes") if isinstance(graph, dict) else None
+    found = set(prof.get("datastores") or [])  # type: ignore[call-overload]
+    for n in nodes if isinstance(nodes, list) else []:
+        if isinstance(n, dict) and n.get("kind") in ("database", "cache", "search") and n.get("tech"):
+            found.add(str(n["tech"]))
+    prof["datastores"] = sorted(found)
 
 
 def profile(snap: Snapshot) -> dict[str, object]:
@@ -205,15 +301,10 @@ def profile(snap: Snapshot) -> dict[str, object]:
         for f in snap.text_files()
         if f.path.endswith((".tf", ".yml", ".yaml", ".json", ".bicep")) and "/.github/" not in f"/{f.path}"
     )
-    frameworks = sorted(
-        {
-            v
-            for k, v in FRAMEWORK_MARKERS.items()
-            if re.search(rf'(?:^|["\s/=]){re.escape(k)}["\s=<>~^@,]', manifests, re.M)
-        }
-    )
+    frameworks, versions = detect_frameworks(snap)
     clouds = sorted(c for c, pats in CLOUD_MARKERS.items() if any(re.search(p, cloud_text) for p in pats))
     paths = list(snap.files)
+    iac = iac_tools(paths)
     iac_only = bool(langs) and set(langs) <= IAC_LANGS
     return {
         "iac_only": iac_only,
@@ -221,6 +312,7 @@ def profile(snap: Snapshot) -> dict[str, object]:
         "lines_of_code": loc,
         "languages": dict(langs.most_common(8)),
         "frameworks": frameworks,
+        "framework_versions": versions,
         "clouds_detected": clouds,
         "datastores": sorted(k for k, p in DATASTORES.items() if re.search(p, manifests)),
         "has_tests": any(TEST_PATH.search(p) for p in paths)
@@ -228,13 +320,8 @@ def profile(snap: Snapshot) -> dict[str, object]:
         "test_files": sum(1 for p in paths if TEST_PATH.search(p)),
         "has_ci": has_ci(paths),
         "has_docker": any(posixpath.basename(p).lower().startswith("dockerfile") for p in paths),
-        "has_iac": any(
-            p.endswith((".tf", ".bicep"))
-            or "cdk.json" in p
-            or "cloudformation" in p.lower()
-            or p.endswith(("template.yaml", "serverless.yml"))
-            for p in paths
-        ),
+        "has_iac": bool(iac),
+        "iac_tools": iac,
         "has_kubernetes": any(
             re.search(r"^\s*kind:\s*(Deployment|StatefulSet|Service)\b", f.text or "", re.M)
             for f in snap.text_files()
