@@ -4,6 +4,7 @@ execute, import or build customer code."""
 from __future__ import annotations
 
 import io
+import math
 import posixpath
 import re
 import stat
@@ -283,11 +284,56 @@ def _specificity(f: RawFinding) -> tuple[bool, int, int, float]:
     return (f.origin != "ai", located, SEV_RANK.get(f.severity, 0), f.confidence)
 
 
+# Same issue class reported by the line-pattern rules (security.py) and the source->sink rules
+# (security_flow.py). Where both fire on the same file:line, the flow finding (taint-aware, CWE/OWASP
+# tagged) is kept and the pattern rule's evidence at that location is merged into it.
+LOCATION_TOPICS: dict[str, str] = {
+    "sec.sql-concat": "flow.sql-injection",
+    "sec.shell-true": "flow.command-injection",
+    "sec.pickle": "flow.insecure-deserialization",
+    "sec.innerhtml": "flow.xss",
+    "sec.jwt-none": "flow.jwt-unverified",
+    "sec.tls-verify-off": "flow.tls-unverified",
+}
+_FOUND_IN = re.compile(r" Found in \d+\+? places\.")
+
+
+def _merge_same_location(findings: list[RawFinding]) -> list[RawFinding]:
+    flows = {f.rule_id: f for f in findings if f.rule_id in LOCATION_TOPICS.values()}
+    out: list[RawFinding] = []
+    for f in findings:
+        flow = flows.get(LOCATION_TOPICS.get(f.rule_id, ""))
+        if flow is None:
+            out.append(f)
+            continue
+        at = {(e.get("path"), e.get("line")): e for e in flow.evidence}
+        keep: list[dict[str, object]] = []
+        for e in f.evidence:
+            target = at.get((e.get("path"), e.get("line")))
+            if target is None:
+                keep.append(e)
+                continue
+            also = list(target.get("also_matched") or [])  # type: ignore[call-overload]
+            if f.rule_id not in also:
+                also.append(f.rule_id)
+            target["also_matched"] = also
+        if not keep:
+            continue  # every location is covered by the flow finding
+        if len(keep) != len(f.evidence):
+            f.evidence = keep
+            where = f" Found in {len(keep)} places." if len(keep) > 1 else ""
+            f.description = _FOUND_IN.sub("", f.description) + where
+        out.append(f)
+    return out
+
+
 def dedup(findings: list[RawFinding], suppress_topics: set[str] | frozenset[str] = frozenset()) -> list[RawFinding]:
     """Keep one finding per canonical topic: the most specific one (deterministic over AI, then most
     located evidence, then highest severity); evidence of the dropped ones is merged into it. Topics in
     ``suppress_topics`` are dropped entirely because the snapshot shows the issue is absent (e.g. Terraform
-    version constraints declared in versions.tf). Findings without a topic pass through in order."""
+    version constraints declared in versions.tf). Findings without a topic pass through in order. Pattern
+    and flow security findings of the same class at the same file:line collapse into the flow finding."""
+    findings = _merge_same_location(findings)
     groups: dict[str, list[RawFinding]] = {}
     order: list[RawFinding | str] = []
     for f in findings:
@@ -315,3 +361,30 @@ def dedup(findings: list[RawFinding], suppress_topics: set[str] | frozenset[str]
                     best.evidence.append(e)
         result.append(best)
     return result
+
+
+# --- secret-likeness ---------------------------------------------------------------------------------
+# A value assigned to a secret-looking name is only reported when it plausibly is a credential: not a
+# label/identifier (`serpapi-google-events`), not a placeholder, and random enough.
+_LABEL_VALUE = re.compile(r"^[a-z]+\d*(?:[-_.][a-z]+\d*)+$")
+_PLACEHOLDER_VALUE = re.compile(
+    r"(?i)changeme|change[_-]me|example|placeholder|xxx|\*\*\*|^<.*>$|\$\{|\{\{|^your[_-]|^replace[_-]?me|^todo$"
+)
+_PASSWORD_NAME = re.compile(r"(?i)passw(?:or)?d|pwd")
+
+
+def shannon_entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    counts = {c: value.count(c) for c in set(value)}
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
+
+
+def plausible_secret(name: str, value: str) -> bool:
+    """False for identifiers/labels, placeholders and (for generic key/token/secret names) low-entropy
+    values. Human-chosen passwords are exempt from the entropy bar."""
+    if _PLACEHOLDER_VALUE.search(value) or _LABEL_VALUE.match(value):
+        return False
+    if _PASSWORD_NAME.search(name):
+        return True
+    return shannon_entropy(value) >= min(3.0, 0.85 * math.log2(max(len(value), 2)))

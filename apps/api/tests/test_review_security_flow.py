@@ -241,3 +241,41 @@ def test_flask_route_params_are_sources():
 def test_minified_bundles_skipped():
     line = "var a=1;" * 200 + "res.redirect(req.query.u);"
     assert hits({"bundle.js": line}) == {}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'export const SERPAPI_KEY = "serpapi-google-events";\n',
+        'const API_KEY = "my_service_label";\n',
+        'const API_TOKEN = "<your-token-here>";\n',
+        'const SECRET = "xxxxxxxxxxxx";\n',
+        'const AUTH_KEY = "aaaabbbbaaaa";\n',
+    ],
+)
+def test_label_placeholder_and_low_entropy_secret_values_skipped(code):
+    assert hits({"src/config.ts": code}) == {}
+
+
+def test_real_looking_secret_value_still_flagged():
+    code = f'export const SERPAPI_KEY = "{fake_secret()}";\n'
+    assert hits({"src/config.ts": code}) == {"flow.hardcoded-secret": [("src/config.ts", 1)]}
+
+
+TAINTED_SHELL = "def view():\n    cmd = request.args['c']\n    subprocess.run(cmd, shell=True)\n"
+
+
+def test_pattern_and_flow_findings_at_same_location_are_merged():
+    from acf.domains.review.analyzers import security
+    from acf.domains.review.analyzers.base import dedup
+
+    snap = snap_of({"app.py": TAINTED_SHELL + "\ndef other():\n    subprocess.run('ls', shell=True)\n"})
+    by_rule = {f.rule_id: f for f in dedup(security.scan(snap) + security_flow.scan(snap))}
+    flow = by_rule["flow.command-injection"]
+    assert [(e["path"], e["line"]) for e in flow.evidence] == [("app.py", 3)]
+    assert flow.evidence[0]["also_matched"] == ["sec.shell-true"]
+    # the pattern finding keeps only the location the flow rule did not report
+    assert [(e["path"], e["line"]) for e in by_rule["sec.shell-true"].evidence] == [("app.py", 6)]
+
+    snap = snap_of({"app.py": TAINTED_SHELL})
+    assert "sec.shell-true" not in {f.rule_id for f in dedup(security.scan(snap) + security_flow.scan(snap))}
