@@ -29,6 +29,7 @@ from acf.domains.review.analyzers import (
     quality,
     requirements,
     security,
+    security_flow,
 )
 from acf.domains.review.analyzers.base import RawFinding, Snapshot, load_zip
 from acf.domains.review.gateway import NoModelAvailable, providers
@@ -145,6 +146,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         found += architecture.gaps(graph, snap)
         profile["target_architectures"] = cloud_map.target_architectures(graph, profile)
         found += await asyncio.to_thread(security.scan, snap)
+        found += await asyncio.to_thread(security_flow.scan, snap)
         found += await asyncio.to_thread(infra.scan, snap)
         found += await asyncio.to_thread(quality.scan, snap)
         analysed |= {"architecture", "bugs", "security", "code_quality", "performance"}
