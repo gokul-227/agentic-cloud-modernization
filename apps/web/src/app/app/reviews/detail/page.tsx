@@ -5,6 +5,7 @@ import clsx from "clsx";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Suspense, useMemo, useState } from "react";
+import { Architecture } from "@/components/review/Architecture";
 import { CloudOptions } from "@/components/review/CloudOptions";
 import { statusTone } from "@/components/review/ProductReview";
 import { TicketControl } from "@/components/review/TicketControl";
@@ -22,6 +23,7 @@ import {
   type Project,
   type Review,
 } from "@/lib/api";
+import { architectureView } from "@/lib/architecture";
 import { cloudView } from "@/lib/cloudOptions";
 import { pullRequestOf, visibleAreas } from "@/lib/github";
 
@@ -138,6 +140,7 @@ function Report() {
   const ai = r.profile.ai;
   const prof = r.profile as Record<string, unknown>;
   const pr = pullRequestOf(r.profile);
+  const archView = architectureView(prof);
   const areas = visibleAreas(AREAS, r);
 
   return (
@@ -219,6 +222,8 @@ function Report() {
               })}
             </div>
           </Card>
+
+          {archView && <Architecture view={archView} />}
 
           <CloudOptions view={cloudView(prof, r.target_cloud)} aiReason={r.coverage.ai?.used ? r.coverage.ai.partial_reason : r.coverage.ai?.reason} />
 
