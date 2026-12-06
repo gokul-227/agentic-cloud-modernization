@@ -6,7 +6,16 @@ import posixpath
 import re
 from dataclasses import dataclass
 
-from acf.domains.review.analyzers.base import RawFinding, Snapshot, line_of, plausible_secret, snippet
+from acf.domains.review.analyzers.base import (
+    SUPPRESSED_NOTE,
+    RawFinding,
+    Snapshot,
+    line_of,
+    nonprod_reason,
+    plausible_secret,
+    snippet,
+    suppressed_at,
+)
 
 CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".java", ".kt", ".go", ".rb", ".php", ".cs", ".rs"}
 CONFIG_EXT = {".env", ".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".properties", ".tf", ".xml", ".conf"}
@@ -249,7 +258,7 @@ RULES = [
         "Use async sleeps or a background job/queue.",
     ),
 ]
-SKIP_SECRET_PATHS = re.compile(r"(^|/)(tests?|fixtures?|examples?|docs?)/|\.(example|sample|template)$|\.md$")
+SKIP_SECRET_PATHS = re.compile(r"(^|/)(examples?|docs?)/|\.(example|sample|template)$|\.md$")
 MAX_PER_RULE = 25
 BUILD_TOOLING = re.compile(
     r"(?i)(^|/)(?:gruntfile|gulpfile|webpack(?:\.[\w-]+)*\.config|rollup\.config|vite\.config|karma\.conf"
@@ -269,8 +278,11 @@ def _ext(path: str) -> str:
 
 def scan(snap: Snapshot) -> list[RawFinding]:
     hits: dict[str, list[dict[str, object]]] = {}
+    suppressed: dict[str, list[dict[str, object]]] = {}
     for f in snap.code_files():
         assert f.text is not None
+        if nonprod_reason(f.path, f.text):
+            continue  # tests, fixtures, dev containers, migrations, Helm test hooks: not production code
         ext = _ext(f.path)
         for rule in RULES:
             if ext not in rule.exts or len(hits.get(rule.id, [])) >= MAX_PER_RULE:
@@ -284,7 +296,11 @@ def scan(snap: Snapshot) -> list[RawFinding]:
                     continue
                 ln = line_of(f.text, m.start())
                 text = "[redacted]" if rule.secret else snippet(f.text, ln)
-                hits.setdefault(rule.id, []).append({"type": "code", "path": f.path, "line": ln, "snippet": text})
+                ev: dict[str, object] = {"type": "code", "path": f.path, "line": ln, "snippet": text}
+                if suppressed_at(f.text, ln):
+                    suppressed.setdefault(rule.id, []).append({**ev, "note": SUPPRESSED_NOTE})
+                    continue
+                hits.setdefault(rule.id, []).append(ev)
                 if len(hits[rule.id]) >= MAX_PER_RULE:
                     break
     out = []
@@ -294,4 +310,19 @@ def scan(snap: Snapshot) -> list[RawFinding]:
         n = len(ev)
         desc = r.description + (f" Found in {n}{'+' if n >= MAX_PER_RULE else ''} places." if n > 1 else "")
         out.append(RawFinding(r.area, r.severity, r.title, desc, r.recommendation, r.id, ev, "S" if n < 5 else "M"))
+    for rid, ev in suppressed.items():
+        r = by_id[rid]
+        out.append(
+            RawFinding(
+                r.area,
+                "info",
+                f"{r.title} ({SUPPRESSED_NOTE})",
+                f"{r.description} {len(ev)} location(s) are {SUPPRESSED_NOTE} (//nolint, # nosec or NOSONAR); "
+                "verify the waiver is still justified.",
+                r.recommendation,
+                f"{rid}-suppressed",
+                ev[:MAX_PER_RULE],
+                "S",
+            )
+        )
     return out
