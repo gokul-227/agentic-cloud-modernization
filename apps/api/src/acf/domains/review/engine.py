@@ -24,6 +24,7 @@ from acf.domains.integrations import cloud as cloud_connector
 from acf.domains.review import ai, cloud_map
 from acf.domains.review.analyzers import (
     architecture,
+    cost,
     dependencies,
     infra,
     inventory,
@@ -200,7 +201,10 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         found += await asyncio.to_thread(security_flow.scan, snap)
         found += await asyncio.to_thread(infra.scan, snap)
         found += await asyncio.to_thread(quality.scan, snap)
-        analysed |= {"architecture", "bugs", "security", "code_quality", "performance"}
+        cost_findings, profile["cost"] = await asyncio.to_thread(cost.analyze, snap, graph, found)
+        found += cost_findings
+        cost.annotate_targets(profile.get("target_architectures"))  # type: ignore[arg-type]
+        analysed |= {"architecture", "bugs", "security", "code_quality", "performance", "cost"}
         if profile.get("has_iac"):
             analysed |= {"cloud", "cost"}
         if settings.osv_enabled:

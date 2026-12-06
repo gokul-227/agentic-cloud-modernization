@@ -7,6 +7,7 @@ import Link from "next/link";
 import { Suspense, useMemo, useState } from "react";
 import { Architecture } from "@/components/review/Architecture";
 import { CloudOptions } from "@/components/review/CloudOptions";
+import { CostEfficiency } from "@/components/review/CostEfficiency";
 import { CoveragePanel } from "@/components/review/CoveragePanel";
 import { statusTone } from "@/components/review/ProductReview";
 import { TicketControl } from "@/components/review/TicketControl";
@@ -26,6 +27,7 @@ import {
 } from "@/lib/api";
 import { architectureView } from "@/lib/architecture";
 import { cloudView } from "@/lib/cloudOptions";
+import { costView } from "@/lib/costView";
 import { pullRequestOf, visibleAreas } from "@/lib/github";
 import { anyRetryPending, findingMeta, groupFindings } from "@/lib/reviewDetails";
 
@@ -313,6 +315,8 @@ function Report() {
           {archView && <Architecture view={archView} narrativePending={narrativePending(review.data)} />}
 
           <CloudOptions view={cloudView(prof, r.target_cloud)} aiReason={r.coverage.ai?.used ? r.coverage.ai.partial_reason : r.coverage.ai?.reason} />
+
+          <CostEfficiency view={costView(prof)} />
 
           {!!ai?.requirements_refined?.length && (
             <Card title="Refined requirements">
