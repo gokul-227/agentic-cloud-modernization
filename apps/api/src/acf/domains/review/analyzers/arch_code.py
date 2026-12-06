@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from acf.domains.review.analyzers.architecture import _Graph, _owner
+from acf.domains.review.analyzers.architecture import AI_SERVICES, _ai_node, _Graph, _match_name, _owner
 from acf.domains.review.analyzers.base import FileEntry, Snapshot
 
 MAX_FILES = 1500
@@ -61,7 +61,7 @@ URL_LIT = re.compile(r"""["'`](https?://[^"'`\s]+)["'`]""")
 
 @dataclass(frozen=True)
 class Signal:
-    kind: str  # produce | consume | schedule | http | db
+    kind: str  # produce | consume | schedule | http | db | ai
     tech: str
     name: str
     line: int
@@ -199,6 +199,9 @@ def _python(text: str) -> list[Signal]:
             out.append(Signal("db", label, label, line))
     has = roots.__contains__
     pubsub = any(i.startswith("google.cloud.pubsub") for i in imports)
+    out += _ai_signals([(i, 1) for i in sorted(imports)])
+    if has("boto3") and (m := BEDROCK_PY.search(text)):
+        out.append(Signal("ai", "Amazon Bedrock", "Amazon Bedrock", _line(text, m.start())))
 
     for node in ast.walk(tree):
         # decorators: Celery tasks, Dramatiq actors, APScheduler jobs
@@ -286,6 +289,20 @@ def _python(text: str) -> list[Signal]:
             if url and (host := _host(url)):
                 out.append(Signal("http", "HTTP", host, ln))
     return out
+
+
+BEDROCK_PY = re.compile(r"""client\(\s*["']bedrock(?:-runtime|-agent-runtime)?["']""")
+
+
+def _ai_signals(imports: list[tuple[str, int]]) -> list[Signal]:
+    """AI model SDK imports (Gemini / Vertex AI, OpenAI, Azure OpenAI, Bedrock, Anthropic)."""
+    out: dict[str, Signal] = {}
+    for mod, ln in imports:
+        name = mod.lower()
+        for dep_pat, _env, label, _cloud in AI_SERVICES:
+            if label not in out and _match_name(dep_pat, name):
+                out[label] = Signal("ai", label, label, ln)
+    return list(out.values())
 
 
 def _pubsub_name(call: ast.Call) -> str | None:
@@ -510,6 +527,7 @@ def _js(text: str) -> list[Signal]:
     out = _apply_rules(text, JS_RULES, lower)
     imports = [(m.group(1), _line(text, m.start())) for m in JS_IMPORT.finditer(text)]
     out += _db_imports(text, imports, JS_DB)
+    out += _ai_signals(imports)
     out += _http(text, JS_HTTP)
     return out
 
@@ -520,6 +538,7 @@ def _regex_lang(lang: str, text: str) -> list[Signal]:
     if lang == "go":
         imports = [(m.group(1), _line(text, m.start())) for m in GO_IMPORT.finditer(text)]
         out += _db_imports(text, imports, GO_DB)
+        out += _ai_signals(imports)
     else:
         out += _db_text(text, db)
     if lang == "ruby" and (qm := RUBY_QUEUE_OPT.search(text)):
@@ -633,6 +652,13 @@ def enrich(g: _Graph, snap: Snapshot) -> dict[str, int]:
                 for o in owners:
                     _append(g.nodes[o], "schedules", {"tech": s.tech, "schedule": s.name[:80], **ev})
                 continue
+            if s.kind == "ai":
+                cloud = next((c for _d, _e, label, c in AI_SERVICES if label == s.tech), None)
+                aid = _ai_node(g, s.tech, cloud, f.path, "code")
+                for o in owners:
+                    g.edge(o, aid, "calls", "inferred", f.path)
+                    _ev_line(g, o, aid, f.path, s.line)
+                continue
             if s.kind == "db":
                 for o in owners:
                     _append(g.nodes[o], "data_access", {"tech": s.tech, **ev})
@@ -649,6 +675,11 @@ def enrich(g: _Graph, snap: Snapshot) -> dict[str, int]:
                         _ev_line(g, o, hid, f.path, s.line)
                 continue
             key = (s.tech, s.name)
+            if key not in queues and s.name in (s.tech.lower(), "default"):
+                # an unnamed SQS / SNS / ... client: reuse a queue declared in IaC instead of a duplicate
+                same = [n["id"] for n in g.nodes.values() if n["kind"] == "queue" and s.tech in str(n["tech"])]
+                if len(same) >= 1:
+                    queues[key] = same[0]
             if key not in queues:
                 if len(queues) >= MAX_QUEUE_NODES:
                     g.truncated = True

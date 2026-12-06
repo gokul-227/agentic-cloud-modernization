@@ -78,7 +78,39 @@ RULES: list[tuple[str, str, str, str, str, str]] = [
         "Amazon API Gateway",
     ),
     ("aws", r"^awsroute53(zone|record|hostedzone|recordset)$", "dns", "dns", "dns", "Amazon Route 53"),
-    ("aws", r"^awssecretsmanagersecret$|^awsssmparameter$", "secrets", "secrets", "secrets", "AWS Secrets Manager"),
+    ("aws", r"^awssecretsmanagersecret$", "secrets", "secrets", "secrets", "AWS Secrets Manager"),
+    ("aws", r"^awsssmparameter$", "config", "config", "config", "AWS Systems Manager Parameter Store"),
+    ("aws", r"^awscognito(userpool|identitypool)$", "identity", "identity", "identity", "Amazon Cognito"),
+    # network: grouped into one component per kind in ``merge`` (a VPC module has dozens of resources)
+    ("aws", r"^aws(ec2)?vpcendpoint\w*$", "network", "endpoints", "network", "VPC endpoints (PrivateLink)"),
+    ("aws", r"^aws(ec2)?flowlog$", "network", "flowlogs", "network", "VPC Flow Logs"),
+    ("aws", r"^aws(ec2)?natgateway$", "network", "nat", "network", "NAT gateway"),
+    ("aws", r"^aws(ec2)?(egressonly)?internetgateway\w*$", "network", "igw", "network", "Internet gateway"),
+    (
+        "aws",
+        r"^aws(ec2)?(vpngateway\w*|customergateway|vpnconnection\w*|transitgateway\w*)$",
+        "network",
+        "vpn",
+        "network",
+        "VPN / Transit Gateway",
+    ),
+    (
+        "aws",
+        r"^aws(ec2)?(default)?(vpc)?securitygroup\w*$",
+        "network",
+        "firewall",
+        "network",
+        "Security groups",
+    ),
+    (
+        "aws",
+        r"^aws(ec2)?(default)?(vpc|subnet\w*|routetable\w*|route|networkacl\w*|vpcipv\dcidrblockassociation"
+        r"|vpcdhcpoptions\w*|vpccidrblock|eip)$",
+        "network",
+        "network",
+        "network",
+        "Amazon VPC",
+    ),
     ("aws", r"^awsiamrole$", "iam", "iam", "iam", "AWS IAM role"),
     (
         "aws",
@@ -157,6 +189,17 @@ RULES: list[tuple[str, str, str, str, str, str]] = [
     ("azure", r"dnszones?$|privatednszones?$|dnsarecord", "dns", "dns", "dns", "Azure DNS"),
     ("azure", r"keyvault$|keyvaults$|microsoftkeyvaultvaults$", "secrets", "secrets", "secrets", "Azure Key Vault"),
     ("azure", r"userassignedidentit(y|ies)$", "iam", "iam", "iam", "Azure managed identity"),
+    ("azure", r"natgateways?$", "network", "nat", "network", "Azure NAT Gateway"),
+    ("azure", r"privateendpoints?$", "network", "endpoints", "network", "Azure Private Endpoint"),
+    ("azure", r"networksecuritygroups?$", "network", "firewall", "network", "Network security groups"),
+    (
+        "azure",
+        r"virtualnetworks?$|virtualnetworkssubnets$|^azurermsubnet$",
+        "network",
+        "network",
+        "network",
+        "Azure Virtual Network",
+    ),
     # --- Google Cloud (Terraform google_*, Pulumi gcp.*)
     ("gcp", r"cloudfunctions2?function$", "compute", "function", "function", "Cloud Run functions"),
     ("gcp", r"cloudrun(v2)?service$|cloudrunv2job$", "compute", "container", "service", "Cloud Run"),
@@ -190,6 +233,10 @@ RULES: list[tuple[str, str, str, str, str, str]] = [
     ("gcp", r"secretmanagersecret$", "secrets", "secrets", "secrets", "Secret Manager"),
     ("gcp", r"serviceaccount$", "iam", "iam", "iam", "IAM service account"),
     ("gcp", r"cloudschedulerjob$", "compute", "scheduler", "cron", "Cloud Scheduler"),
+    ("gcp", r"computerouternat$", "network", "nat", "network", "Cloud NAT"),
+    ("gcp", r"computefirewall$", "network", "firewall", "network", "VPC firewall rules"),
+    ("gcp", r"compute(network|subnetwork)$", "network", "network", "network", "VPC network"),
+    ("gcp", r"identityplatform\w*config$", "identity", "identity", "identity", "Identity Platform"),
 ]
 _COMPILED = [(p, re.compile(rx), c, eq, k, t) for p, rx, c, eq, k, t in RULES]
 
@@ -210,6 +257,8 @@ class IacResource:
 
     @property
     def key(self) -> str:
+        if self.fmt == "terraform":  # Terraform names are unique per type only (aws_vpc.this, aws_subnet.this)
+            return f"terraform:{self.path}:{self.rtype}.{self.name}"
         return f"{self.fmt}:{self.path}:{self.name}"
 
 
@@ -294,8 +343,28 @@ TF_RESOURCE = re.compile(r'(?m)^\s*resource\s+"([\w-]+)"\s+"([\w-]+)"\s*\{')
 TF_REF = re.compile(r"\b((?:aws|azurerm|google|google-beta)_[a-z0-9_]+)\.([A-Za-z_][\w-]*)\b")
 
 
-def _terraform(path: str, text: str) -> list[IacResource]:
+TF_LOCALS = re.compile(r"(?m)^\s*locals\s*\{")
+TF_LOCAL_REF = re.compile(r"\blocal\.([A-Za-z_][\w-]*)")
+
+
+def _tf_locals(text: str) -> dict[str, set[str]]:
+    """local name -> resource addresses its expression references (one level; enough for ``local.vpc_id``)."""
+    out: dict[str, set[str]] = {}
+    for m in TF_LOCALS.finditer(text):
+        body = _strip_comments(_block(text, m.end() - 1))
+        current = ""
+        for line in body.splitlines()[1:]:
+            am = re.match(r"^\s{0,4}([A-Za-z_][\w-]*)\s*=", line)
+            if am:
+                current = am.group(1)
+            if current:
+                out.setdefault(current, set()).update(f"{a}.{b}" for a, b in TF_REF.findall(line))
+    return out
+
+
+def _terraform(path: str, text: str, local_refs: dict[str, set[str]] | None = None) -> list[IacResource]:
     out: list[IacResource] = []
+    local_refs = local_refs or {}
     for m in TF_RESOURCE.finditer(text):
         rtype, name = m.group(1), m.group(2)
         body = _block(text, m.end() - 1)
@@ -309,9 +378,12 @@ def _terraform(path: str, text: str) -> list[IacResource]:
         clean = _strip_comments(body)
         dep = re.search(r"depends_on\s*=\s*\[([^\]]*)\]", clean)
         deps = {f"{a}.{b}" for a, b in TF_REF.findall(dep.group(1))} if dep else set()
-        for a, b in TF_REF.findall(clean):
-            addr = f"{a}.{b}"
-            res.refs.append((f"terraform:{addr}", "depends_on" if addr in deps else "uses"))
+        addrs = [f"{a}.{b}" for a, b in TF_REF.findall(clean)]
+        for local in TF_LOCAL_REF.findall(clean):
+            addrs += sorted(local_refs.get(local, ()))
+        for addr in dict.fromkeys(addrs):
+            if addr != f"{rtype}.{name}":
+                res.refs.append((f"terraform:{addr}", "depends_on" if addr in deps else "uses"))
     # Terraform addresses are global across a module's files; keys use the address, not the path.
     return out
 
@@ -376,10 +448,21 @@ def _cfn_doc(text: str, path: str) -> dict[str, Any] | None:
     return doc
 
 
+# SAM event source type -> edge kind (the edge points from the event source to the function).
+SAM_EVENT_KIND = {"api": "routes", "httpapi": "routes"}
+IMPLICIT_API = {
+    "api": ("ServerlessRestApi", "AWS::Serverless::Api"),
+    "httpapi": ("ServerlessHttpApi", "AWS::Serverless::HttpApi"),
+}
+
+
 def _cloudformation(path: str, text: str, doc: dict[str, Any]) -> list[IacResource]:
     resources: dict[str, Any] = doc["Resources"]
     names = {str(k) for k in resources}
     out: list[IacResource] = []
+    implicit: dict[str, IacResource] = {}
+    globals_ = doc.get("Globals") if isinstance(doc.get("Globals"), dict) else {}
+    global_fn_refs = sorted(set(_cfn_targets(globals_.get("Function"), names)))
     for name, body in resources.items():
         if not isinstance(body, dict) or not isinstance(body.get("Type"), str):
             continue
@@ -392,8 +475,31 @@ def _cloudformation(path: str, text: str, doc: dict[str, Any]) -> list[IacResour
         for d in [dep] if isinstance(dep, str) else dep if isinstance(dep, list) else []:
             if str(d) in names:
                 res.refs.append((f"cloudformation:{path}:{d}", "depends_on"))
-        for target in _cfn_targets({"p": body.get("Properties"), "e": body.get("Events")}, names):
+        props = body.get("Properties") if isinstance(body.get("Properties"), dict) else {}
+        plain = {k: v for k, v in props.items() if k != "Events"}
+        for target in _cfn_targets({"p": plain, "e": body.get("Events")}, names):
             res.refs.append((f"cloudformation:{path}:{target}", "uses"))
+        if body["Type"] == "AWS::Serverless::Function":
+            for target in global_fn_refs:
+                res.refs.append((f"cloudformation:{path}:{target}", "uses"))
+        events = props.get("Events") if isinstance(props.get("Events"), dict) else {}
+        for ev in events.values():
+            if not isinstance(ev, dict):
+                continue
+            etype = str(ev.get("Type") or "").lower()
+            kind = SAM_EVENT_KIND.get(etype, "triggers")
+            targets = list(_cfn_targets(ev.get("Properties"), names))
+            if not targets and etype in IMPLICIT_API:  # SAM creates an implicit API for the function
+                api_name, api_type = IMPLICIT_API[etype]
+                if api_name not in implicit:
+                    api = _make(api_name, api_type, "cloudformation", path, line)
+                    if api is not None:
+                        implicit[api_name] = api
+                        out.append(api)
+                if api_name in implicit:
+                    res.refs.append((implicit[api_name].key, f"rev:{kind}"))
+            for target in targets:
+                res.refs.append((f"cloudformation:{path}:{target}", f"rev:{kind}"))
         out.append(res)
     return out
 
@@ -500,12 +606,17 @@ def _pulumi(path: str, text: str) -> list[IacResource]:
 def parse(snap: Snapshot) -> list[IacResource]:
     """All IaC resources in the snapshot (classified and unclassified), with resolved reference keys."""
     out: list[IacResource] = []
+    local_refs: dict[str, dict[str, set[str]]] = {}  # module directory -> locals
+    for f in snap.text_files():
+        if f.path.lower().endswith(".tf") and "locals" in (f.text or ""):
+            for k, v in _tf_locals(f.text or "").items():
+                local_refs.setdefault(posixpath.dirname(f.path), {}).setdefault(k, set()).update(v)
     for f in snap.text_files():
         text = f.text or ""
         lower = f.path.lower()
         base = posixpath.basename(lower)
         if lower.endswith(".tf"):
-            out += _terraform(f.path, text)
+            out += _terraform(f.path, text, local_refs.get(posixpath.dirname(f.path)))
         elif lower.endswith(".bicep"):
             out += _bicep(f.path, text)
         elif lower.endswith((".yaml", ".yml", ".json", ".template")) and base not in (
@@ -548,17 +659,60 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "node"
 
 
+# Resources of these equivalences collapse into one component per (provider, equivalence): always for
+# network plumbing, and from GROUP_MIN resources on for roles, parameters and secrets.
+GROUP_ALWAYS = {"network", "endpoints", "flowlogs", "nat", "igw", "vpn", "firewall"}
+GROUP_MANY = {"iam", "config", "secrets"}
+GROUP_MIN = 3
+GROUP_LABEL = {
+    "network": "{tech} (subnets, routing)",
+    "endpoints": "{tech}",
+    "flowlogs": "{tech}",
+    "nat": "{tech}s",
+    "igw": "{tech}s",
+    "vpn": "{tech}",
+    "firewall": "{tech}",
+    "iam": "{tech}s",
+    "config": "{tech} parameters",
+    "secrets": "{tech} secrets",
+}
+
+
+def _group_key(r: IacResource, counts: dict[tuple[str, str], int]) -> tuple[str, str] | None:
+    key = (r.provider, r.equivalence)
+    if r.equivalence in GROUP_ALWAYS or (r.equivalence in GROUP_MANY and counts.get(key, 0) >= GROUP_MIN):
+        return key
+    return None
+
+
 def merge(g: Any, snap: Snapshot) -> None:
     """Add classified IaC resources and their references to an architecture ``_Graph``."""
     resources = parse(snap)
     by_key = {r.key: r for r in resources}
-    ids: dict[str, str] = {}
+    counts: dict[tuple[str, str], int] = {}
     for r in resources:
-        if not r.category or len(ids) >= MAX_RESOURCES:
+        if r.category:
+            counts[(r.provider, r.equivalence)] = counts.get((r.provider, r.equivalence), 0) + 1
+    ids: dict[str, str] = {}
+    groups: dict[tuple[str, str], str] = {}
+    for r in resources:
+        if not r.category:
             continue
-        name = r.name
+        gkey = _group_key(r, counts)
+        if gkey and gkey in groups:
+            nid = groups[gkey]
+            n = g.nodes[nid]
+            n["resource_count"] = n.get("resource_count", 1) + 1
+            g._ev(n, r.path)
+            ids[r.key] = nid
+            continue
+        if len(set(ids.values())) >= MAX_RESOURCES:
+            continue
+        name = GROUP_LABEL.get(r.equivalence, "{tech}").format(tech=r.tech) if gkey else r.name
+        if not gkey and r.fmt == "terraform" and r.name in ("this", "main", "default", "self", "example"):
+            name = f"{r.rtype}.{r.name}"
         existing = g.nodes.get(_slug(name))
-        if existing is not None and existing.get("iac") and existing.get("resource_type") != r.rtype:
+        if existing is not None and existing.get("iac") and existing.get("resource_type") != r.rtype and not gkey:
             name = f"{r.name} {r.category}"
         nid = g.node(
             name,
@@ -571,6 +725,7 @@ def merge(g: Any, snap: Snapshot) -> None:
             category=r.category,
             equivalence=r.equivalence,
             iac=r.fmt,
+            **({"grouped": True, "resource_count": 1} if gkey else {}),
         )
         if not nid:
             continue
@@ -580,18 +735,41 @@ def merge(g: Any, snap: Snapshot) -> None:
                 ev["line"] = r.line
                 break
         ids[r.key] = nid
+        if gkey:
+            groups[gkey] = nid
+        if r.equivalence == "identity":
+            approach = f"Hosted identity provider ({r.tech})"
+            a = g.auth.setdefault(approach, {"approach": approach, "evidence": []})
+            if {"path": r.path} not in a["evidence"] and len(a["evidence"]) < 6:
+                a["evidence"].append({"path": r.path})
     # Edges: follow references through unclassified resources (one hop) so lambda -> policy -> table
-    # still links lambda to table.
+    # still links lambda to table. ``rev:<kind>`` references point from the target to the resource
+    # (an event source triggering a function, an API routing to it).
     for r in resources:
         src = ids.get(r.key)
         if not src:
+            if _norm(r.rtype) in ("awslambdaeventsourcemapping", "awslambdaeventsourcemappings"):
+                _event_source_mapping(g, r, ids, by_key)
             continue
         for target, kind in r.refs:
             dst = ids.get(target)
+            if dst and kind.startswith("rev:"):
+                g.edge(dst, src, kind[4:], "declared", r.path)
+                continue
             if dst:
                 g.edge(src, dst, kind, "declared", r.path)
                 continue
             mid = by_key.get(target)
-            for t2, _k2 in mid.refs if mid is not None and not mid.category else []:
+            for t2, _k2 in mid.refs if mid is not None and not mid.category and not kind.startswith("rev:") else []:
                 if ids.get(t2):
                     g.edge(src, ids[t2], "uses", "declared", r.path)
+
+
+def _event_source_mapping(g: Any, r: IacResource, ids: dict[str, str], by_key: dict[str, IacResource]) -> None:
+    """aws_lambda_event_source_mapping / AWS::Lambda::EventSourceMapping: queue or stream -> function."""
+    targets = [t for t, _ in r.refs if t in ids]
+    fns = [t for t in targets if by_key[t].equivalence == "function"]
+    for fn in fns:
+        for t in targets:
+            if t not in fns:
+                g.edge(ids[t], ids[fn], "triggers", "declared", r.path)

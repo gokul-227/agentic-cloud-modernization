@@ -200,9 +200,15 @@ def _limits(containers: list[dict[str, Any]]) -> bool:
     )
 
 
-def extract_into(g: Any, snap: Snapshot, env_refs: list[tuple[str, str, str]]) -> bool:
-    """Add Helm chart components to the architecture graph ``g`` (architecture._Graph)."""
-    from acf.domains.review.analyzers.architecture import _classify_image, _env_names, _ports, _slug
+def extract_into(
+    g: Any,
+    snap: Snapshot,
+    env_refs: list[tuple[str, str, str]],
+    env_vals: list[tuple[str, str, str, str]] | None = None,
+) -> bool:
+    """Add Helm chart components to the architecture graph ``g`` (architecture._Graph). Literal env values
+    are appended to ``env_vals`` only to resolve service-to-service references; they are never stored."""
+    from acf.domains.review.analyzers.architecture import _classify_image, _env_pairs, _ports, _slug
 
     found = False
     for root, meta in _charts(snap):
@@ -284,6 +290,8 @@ def extract_into(g: Any, snap: Snapshot, env_refs: list[tuple[str, str, str]]) -
                     if not nid:
                         continue
                     n = g.nodes[nid]
+                    if image and not cls and n.get("image") is None:
+                        n["image"] = image[:120]
                     if n.get("origin") != "helm":
                         continue  # already described by a plain manifest; keep that description
                     if kind == "CronJob":
@@ -297,8 +305,10 @@ def extract_into(g: Any, snap: Snapshot, env_refs: list[tuple[str, str, str]]) -
                         )
                     for c in containers:
                         n["ports"] = sorted({*n["ports"], *_ports(c.get("ports"))})
-                        for env in _env_names(c.get("env")):
+                        for env, val in _env_pairs(c.get("env")):
                             env_refs.append((nid, env, path))
+                            if val and PLACEHOLDER not in val and env_vals is not None:
+                                env_vals.append((nid, env, val, path))
                     if n["kind"] in ("service", "frontend", "worker") and (
                         kind == "StatefulSet" or "persistentVolumeClaim" in str(pspec.get("volumes") or "")
                     ):
