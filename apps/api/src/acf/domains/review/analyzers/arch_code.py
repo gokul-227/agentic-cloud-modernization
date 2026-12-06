@@ -120,6 +120,11 @@ PY_DB = {
     "boto3.dynamodb": "DynamoDB",
     "elasticsearch": "Elasticsearch client",
 }
+# data_access client label -> (kind, tech, display) of the store node it implies
+CODE_STORES: dict[str, tuple[str, str, str]] = {
+    "Elasticsearch client": ("search", "Elasticsearch", "Search index"),
+    "Redis client": ("cache", "Redis", "Redis"),
+}
 PY_HTTP_FUNCS = {"get", "post", "put", "patch", "delete", "head", "request", "urlopen", "Request", "stream"}
 PY_HTTP_MODS = ("requests", "httpx", "aiohttp", "urllib", "urllib3")
 
@@ -662,6 +667,12 @@ def enrich(g: _Graph, snap: Snapshot) -> dict[str, int]:
             if s.kind == "db":
                 for o in owners:
                     _append(g.nodes[o], "data_access", {"tech": s.tech, **ev})
+                store = CODE_STORES.get(s.tech)
+                if store:  # a search / cache client in code means that store is part of the architecture
+                    sid = g.data(*store, f.path)
+                    for o in owners:
+                        g.edge(o, sid, "uses", "inferred", f.path)
+                        _ev_line(g, o, sid, f.path, s.line)
                 continue
             if s.kind == "http":
                 for o in owners:

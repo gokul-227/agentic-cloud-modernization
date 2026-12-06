@@ -222,6 +222,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         found += inventory.findings(profile)
         graph = await asyncio.to_thread(architecture.extract, snap)
         profile["current_architecture"] = graph
+        inventory.merge_graph(profile, graph)  # data stores from Compose / Kubernetes / IaC / code
         found += architecture.gaps(graph, snap)
         profile["target_architectures"] = cloud_map.target_architectures(graph, profile)
         found += await asyncio.to_thread(security.scan, snap)
