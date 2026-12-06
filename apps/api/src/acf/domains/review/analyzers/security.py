@@ -6,7 +6,7 @@ import posixpath
 import re
 from dataclasses import dataclass
 
-from acf.domains.review.analyzers.base import RawFinding, Snapshot, line_of, snippet
+from acf.domains.review.analyzers.base import RawFinding, Snapshot, line_of, plausible_secret, snippet
 
 CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".java", ".kt", ".go", ".rb", ".php", ".cs", ".rs"}
 CONFIG_EXT = {".env", ".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".properties", ".tf", ".xml", ".conf"}
@@ -92,7 +92,7 @@ RULES = [
         "security",
         "high",
         "Hard-coded password or secret",
-        r"""(?i)\b(password|passwd|pwd|secret|api_?key|token)\s*[:=]\s*["'][^"'\s$\{]{8,}["']""",
+        r"""(?i)\b(?P<name>password|passwd|pwd|secret|api_?key|token)\s*[:=]\s*["'](?P<val>[^"'\s$\{]{8,})["']""",
         ALL,
         "A credential-like value is assigned literally in code or configuration.",
         "Read secrets from environment variables or a secrets manager; never commit them.",
@@ -271,6 +271,8 @@ def scan(snap: Snapshot) -> list[RawFinding]:
             if rule.secret and SKIP_SECRET_PATHS.search(f.path):
                 continue
             for m in rule.pattern.finditer(f.text):
+                if "val" in rule.pattern.groupindex and not plausible_secret(m.group("name"), m.group("val")):
+                    continue
                 ln = line_of(f.text, m.start())
                 text = "[redacted]" if rule.secret else snippet(f.text, ln)
                 hits.setdefault(rule.id, []).append({"type": "code", "path": f.path, "line": ln, "snippet": text})

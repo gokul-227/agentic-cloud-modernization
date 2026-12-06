@@ -252,8 +252,6 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
                 review_retry = True
                 state = _retry_state(0, len(ai.REVIEW_RETRY_DELAYS), ai.REVIEW_RETRY_DELAYS, str(exc))
                 coverage["ai"]["review_retry"] = state
-                # Also marks the review for the startup resume lookup (acf.pending_cloud_retries).
-                coverage["ai"]["cloud_retry"] = {**state, "waiting_for": "review_retry"}
         graph_now = profile.get("current_architecture")
         if isinstance(graph_now, dict) and graph_now.get("nodes") and coverage["ai"].get("used"):
             narrative, nstate = await _narrative_once(settings, graph_now, profile, cloud)
@@ -612,8 +610,6 @@ async def retry_ai_review(org_id: uuid.UUID, review_id: uuid.UUID, done: int = 0
     async def store(org: uuid.UUID, rid: uuid.UUID, retry: dict[str, object], result: dict | None = None) -> None:
         if result is None:
             await _update_retry(org, rid, "review_retry", retry)
-            if retry.get("pending") is False:  # gave up: the dependent cloud options are settled too
-                await _update_retry(org, rid, "cloud_retry", {**retry, "waiting_for": "review_retry"})
             return
         cloud_req, graph, cloud = await _apply_ai_review(org, rid, result["findings"], result["extra"], result["model"])
         await _update_retry(org, rid, "review_retry", retry)
@@ -650,9 +646,10 @@ async def _narrative_attempts(org_id: uuid.UUID, review_id: uuid.UUID) -> int | 
 
 
 async def resume_cloud_retries() -> int:
-    """On startup, reschedule background AI retries (cloud options and architecture narrative) that a
-    restart interrupted, with their remaining attempts. Discovery uses a narrow SECURITY DEFINER lookup
-    (no tenant context yet); each review is then read and updated under its own organization's RLS binding."""
+    """On startup, reschedule background AI retries (summary/findings, cloud options and architecture
+    narrative) that a restart interrupted, with their remaining attempts. Discovery uses a narrow SECURITY
+    DEFINER lookup (no tenant context yet); each review is then read and updated under its own organization's
+    RLS binding."""
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=None, user=None, principal="system:review")
         pending = (await s.execute(sql_text("SELECT id, organization_id FROM acf.pending_cloud_retries()"))).all()
@@ -667,7 +664,6 @@ async def resume_cloud_retries() -> int:
             if review_done >= len(ai.REVIEW_RETRY_DELAYS):
                 settled = {"pending": False, "attempts": review_done, "max_attempts": len(ai.REVIEW_RETRY_DELAYS)}
                 await _update_retry(org_id, review_id, "review_retry", settled)
-                await _update_retry(org_id, review_id, "cloud_retry", {**settled, "waiting_for": "review_retry"})
             else:
                 _spawn(retry_ai_review(org_id, review_id, review_done))
                 resumed += 1
@@ -702,3 +698,13 @@ async def resume_cloud_retries() -> int:
 
 def schedule(org_id: uuid.UUID, review_id: uuid.UUID) -> None:
     _spawn(run_review(org_id, review_id))
+
+
+async def cancel_background_tasks() -> None:
+    """Cancel and await every background review/retry task (shutdown and test teardown)."""
+    while _tasks:
+        pending = list(_tasks)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        _tasks.difference_update(pending)

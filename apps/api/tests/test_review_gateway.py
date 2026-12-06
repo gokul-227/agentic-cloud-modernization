@@ -232,7 +232,7 @@ async def test_failed_summary_call_is_retried_in_background(client, make_user, m
     cov = rv["coverage"]["ai"]
     assert rv["status"] == "completed" and rv["summary"] is None and cov["used"] is False
     assert cov["review_retry"]["pending"] is True and cov["review_retry"]["next_attempt_at"]
-    assert cov["cloud_retry"]["pending"] is True  # marks the review for the startup resume lookup
+    assert "cloud_retry" not in cov  # the review_retry itself is found by the startup resume lookup
 
     for _ in range(60):
         await asyncio.sleep(0.1)
@@ -245,3 +245,60 @@ async def test_failed_summary_call_is_retried_in_background(client, make_user, m
     assert cov["cloud_retry"]["pending"] is False
     assert rv["profile"]["ai"]["recommended_cloud"] == "gcp"
     assert "features" not in rv["coverage"]["not_analysed"]
+
+
+async def test_pending_summary_retry_is_resumed_on_startup(client, make_user, monkeypatch):
+    import uuid
+
+    from acf.domains.review import engine
+    from tests.test_review_multicloud import GOOD
+    from tests.test_reviews_api import setup_project, wait_review
+
+    state = {"first_calls": 0}
+
+    async def fake(settings, system, user, *, max_tokens=6000):
+        if "THREE" in system:
+            return GOOD, "groq:test"
+        state["first_calls"] += 1
+        if state["first_calls"] == 1:
+            raise NoModelAvailable("groq: HTTP 429 rate_limit_exceeded", rate_limited=True)
+        return {"summary": "Resumed summary.", "findings": []}, "groq:test"
+
+    async def no_retry(*args, **kwargs):  # the "restart" interrupts the in-process retry
+        return None
+
+    monkeypatch.setattr(ai, "complete_json", fake)
+    monkeypatch.setattr(engine, "providers", lambda s: ["groq"])
+    real_retry = engine.retry_ai_review
+    monkeypatch.setattr(engine, "retry_ai_review", no_retry)
+    u = await make_user("aisumresume")
+    pid = await setup_project(u)
+    src = await client.post(
+        f"/api/v1/projects/{pid}/sources/requirements",
+        headers=u.h(),
+        json={"name": "Spec", "content": "Users can sign up, log in and buy products from the shop."},
+    )
+    assert src.status_code == 201, src.text
+    rv = (await client.post(f"/api/v1/projects/{pid}/reviews", json={}, headers=u.h())).json()
+    rv = await wait_review(u, rv["id"])
+    cov = rv["coverage"]["ai"]
+    assert cov["review_retry"]["pending"] is True and "cloud_retry" not in cov
+    review_id, org_id = uuid.UUID(rv["id"]), uuid.UUID(u.org)
+    await engine._update_retry(org_id, review_id, "review_retry", {"pending": True, "attempts": 1, "max_attempts": 3})
+
+    monkeypatch.setattr(engine, "retry_ai_review", real_retry)
+    assert await engine.resume_cloud_retries() >= 1
+    for _ in range(60):
+        await asyncio.sleep(0.1)
+        rv = (await client.get(f"/api/v1/reviews/{rv['id']}", headers=u.h())).json()
+        if not rv["coverage"]["ai"]["review_retry"]["pending"]:
+            break
+    cov = rv["coverage"]["ai"]
+    assert cov["review_retry"]["succeeded"] is True and cov["review_retry"]["attempts"] == 2
+    assert rv["summary"] == "Resumed summary." and cov["used"] is True
+
+    # Exhausted retries are settled rather than left pending forever.
+    await engine._update_retry(org_id, review_id, "review_retry", {"pending": True, "attempts": 3, "max_attempts": 3})
+    await engine.resume_cloud_retries()
+    rv = (await client.get(f"/api/v1/reviews/{rv['id']}", headers=u.h())).json()
+    assert rv["coverage"]["ai"]["review_retry"]["pending"] is False

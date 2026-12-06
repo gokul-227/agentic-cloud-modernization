@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from acf.domains.review.analyzers.base import RawFinding, Snapshot, snippet
+from acf.domains.review.analyzers.base import RawFinding, Snapshot, plausible_secret, snippet
 
 MAX_PER_RULE = 25
 AddFn = Callable[[str, str, int, str], None]
@@ -867,6 +867,8 @@ def _scan_secrets(path: str, ext: str, text: str, code: str, add: AddFn) -> None
         if SECRET_NAME_RE_SKIP.search(key.split(".")[-1]) or PLACEHOLDER.search(val):
             continue
         if len(set(val)) < 4 or SCOPE_LIKE.match(val) or re.search(r"(?i)token_?key$|_key_name$", key):
+            continue
+        if not plausible_secret(key, val):
             continue
         ln = code.count("\n", 0, m.start("val")) + 1
         line = snippet(text, ln, max_len=400)

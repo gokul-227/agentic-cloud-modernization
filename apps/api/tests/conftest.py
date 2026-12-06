@@ -3,6 +3,7 @@ against the real app (RLS enforced through the non-owner `acf_app` role)."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import uuid
@@ -55,6 +56,27 @@ async def database() -> AsyncIterator[None]:
     from acf.db import dispose_engine
 
     await dispose_engine()
+
+
+@pytest.fixture(autouse=True)
+async def _isolate_background_work(monkeypatch) -> AsyncIterator[None]:  # type: ignore[no-untyped-def]
+    """Background review runs and AI retries must not outlive the test that started them, and the
+    process-wide gateway rate-limit state must not leak between tests. Retries default to no delay;
+    a test that needs to observe the pending state sets its own delays."""
+    from acf.domains.integrations import pr_review
+    from acf.domains.review import ai, engine, gateway
+
+    for name in ("CLOUD_RETRY_DELAYS", "NARRATIVE_RETRY_DELAYS", "REVIEW_RETRY_DELAYS"):
+        monkeypatch.setattr(ai, name, (0.0, 0.0, 0.0))
+    gateway.reset_rate_limits()
+    yield
+    await engine.cancel_background_tasks()
+    pending = list(pr_review._tasks)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    pr_review._tasks.difference_update(pending)
+    gateway.reset_rate_limits()
 
 
 @pytest.fixture(scope="session")
