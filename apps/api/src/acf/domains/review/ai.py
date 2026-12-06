@@ -18,10 +18,12 @@ from acf.domains.review.gateway import NoModelAvailable, complete_json
 from acf.domains.review.models import AREAS, SEVERITIES
 from acf.domains.review.postprocess import (
     build_facts,
+    enforce_target_cloud,
     facts_digest,
     ground_requirements,
     guard_cloud_options,
     guard_service_claims,
+    neutralise_cloud_subset,
     new_drop_log,
     requirements_only_findings,
     scrub_text,
@@ -101,7 +103,10 @@ cites at least one signal id (e.g. [stack.dotnet]) of the cloud you pick and exp
 ranking; if the customer is already invested in a cloud, keep it unless the evidence is strong. When the
 deterministic recommendation is "undecided" (low confidence), set recommended_cloud to null and say in
 recommendation_reason that the evidence does not favour one cloud and any of the three fits, so the choice
-depends on team skills and commercial agreements; never present a single cloud as clearly best then. Relative
+depends on team skills and commercial agreements; never present a single cloud as clearly best then, and
+never name a subset of the clouds ("AWS or GCP") as the target: describe the target as provider-neutral
+service categories (the capabilities in the deterministic service mapping) that each map to a managed
+service on all three clouds. Relative
 cost levels are also computed deterministically from pricing models: use the given level per cloud and explain
 its drivers; do not invent different levels and never compare two clouds in a way that contradicts their
 levels (e.g. "higher than AWS" when AWS is higher)."""
@@ -365,12 +370,9 @@ def validate_cloud_options(data: dict, preferred: str | None, det: dict | None =
     }
     if det is not None:
         out = _apply_det(out, data, det)
-    target = preferred if preferred in CLOUDS else out["recommended_cloud"] or (det or {}).get("leading") or rec
-    # Backward compatibility for older report views: the option for the target cloud.
-    out["target_architecture"] = {
-        k: v for k, v in options[target].items() if k in ("cloud", "overview", "components", "migration_steps")
-    }
-    return out
+    # Backward compatibility for older report views: the option for the recommended cloud, or a
+    # cloud-neutral target when the recommendation is undecided (the AI never picks the cloud then).
+    return enforce_target_cloud(out)
 
 
 def cloud_digest(
@@ -515,35 +517,62 @@ def _node_index(graph: dict) -> dict[str, str]:
 
 
 def table_strategies(targets: object) -> dict[str, str]:
-    """Default strategy per component from the deterministic target tables, when all clouds agree."""
+    """Default strategy per component from the deterministic target tables, when all clouds agree.
+    The proposed (requirements-only) table's legacy "new" is the narrative's "build"."""
     seen: dict[str, set[str]] = {}
     for block in target_clouds(targets).values():
         for row in block.get("rows") or []:
-            if isinstance(row, dict) and row.get("component") and row.get("strategy") in STRATEGIES:
-                seen.setdefault(str(row["component"]), set()).add(str(row["strategy"]))
+            strategy = "build" if isinstance(row, dict) and row.get("strategy") == "new" else None
+            strategy = strategy or (row.get("strategy") if isinstance(row, dict) else None)
+            if isinstance(row, dict) and row.get("component") and strategy in STRATEGIES:
+                seen.setdefault(str(row["component"]), set()).add(str(strategy))
     return {c: next(iter(v)) for c, v in seen.items() if len(v) == 1}
 
 
-def _align(narrative: dict, table: dict[str, str]) -> dict:
-    """The narrative must not contradict the target table: where the table has a strategy for a
-    component (e.g. a containerised Next.js app on App Runner / Cloud Run = replatform), it wins, and a
-    "lift-and-shift" explanation that no longer fits is replaced."""
-    aligned = 0
+STRATEGY_LINE = {
+    "rehost": "Lift the component onto VMs or containers unchanged (see the target architecture table).",
+    "replatform": "Move onto a managed platform service (see the target architecture table).",
+    "refactor": "Rework the component for the target platform (see the target architecture table).",
+    "retain": "Keep the component as it is for now (see the target architecture table).",
+    "retire": "Decommission the component (see the target architecture table).",
+    "build": "Build the component on a managed service (see the target architecture table).",
+}
+
+
+def _align(narrative: dict, table: dict[str, str], graph: dict | None = None) -> dict:
+    """The target table is the source of truth for each component's strategy: where all clouds agree,
+    the narrative's strategy is overwritten (with a deterministic explanation when the AI's no longer
+    fits), and table components the narrative left out are added to the last phase. Requirements-only
+    plans use "build" in both the table and the narrative."""
+    aligned = added = 0
+    names = {str(n["id"]): str(n.get("name") or n["id"]) for n in (graph or {}).get("nodes") or []}
+    seen: set[str] = set()
     for p in narrative["phases"]:
         for c in p["components"]:
+            seen.add(c["id"])
             want = table.get(c["id"])
-            # only the rehost/replatform distinction is deterministic; retain/retire/refactor are judgements
-            if want and want != c["strategy"] and {want, c["strategy"]} <= {"rehost", "replatform"}:
+            if want and want != c["strategy"]:
                 aligned += 1
-                if want == "replatform" and _LIFT.search(c["why"]):
-                    c["why"] = "Move onto a managed platform service (see the target architecture table)."
+                keep_why = {want, c["strategy"]} <= {"rehost", "replatform"} and not (
+                    want == "replatform" and _LIFT.search(c["why"])
+                )
+                if not keep_why:
+                    c["why"] = STRATEGY_LINE[want]
                 c["strategy"] = want
+    missing = [cid for cid in table if cid not in seen and (not names or cid in names)]
+    if missing and narrative["phases"]:
+        last = narrative["phases"][-1]["components"]
+        for cid in missing:
+            last.append({"id": cid, "strategy": table[cid], "why": STRATEGY_LINE[table[cid]], "added_from_table": True})
+            added += 1
     narrative["strategies"] = {}
     for p in narrative["phases"]:
         for c in p["components"]:
             narrative["strategies"].setdefault(c["id"], c["strategy"])
     if aligned:
         narrative["aligned_with_table"] = aligned
+    if added:
+        narrative["added_from_table"] = added
     return narrative
 
 
@@ -623,8 +652,7 @@ async def architecture_narrative(
         raise InvalidNarrative("empty architecture graph")
     data, model = await complete_json(settings, BUILD_SYSTEM if mode == "build" else ARCH_SYSTEM, text, max_tokens=1200)
     out = validate_narrative(data, graph, mode)
-    if mode != "build":
-        out = _align(out, table_strategies(targets))
+    out = _align(out, table_strategies(targets), graph)
     if allowed is not None:
         out["rationale"] = guard_clouds(out["rationale"], allowed)
         out["risks"] = [r for r in (guard_clouds(x, allowed) for x in out["risks"]) if r]
@@ -656,6 +684,12 @@ _CURRENT_USE = re.compile(
     r"currently|existing|already|leverag\w+|provisioned|provisions|on top of|integrat\w+ with)\b",
     re.I,
 )
+
+
+def is_undecided(profile: dict, preferred: str | None = None) -> bool:
+    """No preferred cloud and the deterministic recommendation is undecided."""
+    reco = profile.get("cloud_recommendation") if isinstance(profile, dict) else None
+    return preferred not in CLOUDS and isinstance(reco, dict) and bool(reco.get("undecided"))
 
 
 def allowed_clouds(profile: dict, preferred: str | None = None) -> set[str]:
@@ -771,6 +805,7 @@ async def review(
     )
     known = set(snap.files) if snap else set()
     allowed = allowed_clouds(profile, cloud)
+    undecided = is_undecided(profile, cloud)
     out = []
     for f in data.get("findings") or []:
         if not isinstance(f, dict) or f.get("area") not in AREAS:
@@ -819,11 +854,18 @@ async def review(
                 )
             )
     out = validate_against_facts(out, facts, dropped)
+    if undecided:
+        for f in out:
+            if f.origin == "ai":
+                f.title = neutralise_cloud_subset(f.title, dropped)
+                f.description = neutralise_cloud_subset(f.description, dropped)
+                f.recommendation = neutralise_cloud_subset(f.recommendation, dropped)
     if snap is None and requirements:
         requirements_only_findings(out, "\n".join(t for _, t in requirements), dropped)
 
     def text_guard(x: object) -> str:
-        return guard_service_claims(scrub_text(guard_clouds(x, allowed), facts, dropped), dropped)
+        s = guard_service_claims(scrub_text(guard_clouds(x, allowed), facts, dropped), dropped)
+        return neutralise_cloud_subset(s, dropped) if undecided else s
 
     refined_raw = data.get("requirements_refined") if isinstance(data.get("requirements_refined"), list) else []
     refined = [r for r in (text_guard(x) for x in refined_raw) if r]
@@ -850,11 +892,14 @@ async def review(
     }
     # In-memory only: the engine moves it to coverage.ai.dropped_ai.
     extra["dropped_ai"] = dropped
+    # In-memory only: the engine moves it to coverage.ai.models (per-stage model, so fallbacks show).
+    extra["models"] = {"summary": model}
     preferred = cloud if cloud in CLOUDS else None
     cdigest = cloud_digest(profile, mapping or [], requirements, extra.get("summary"), prior + out, stage, cloud)
     try:
-        opts, _ = await cloud_options(settings, cdigest, preferred)
-        extra.update(guard_cloud_options(opts, dropped))
+        opts, cmodel = await cloud_options(settings, cdigest, preferred)
+        extra.update(guard_cloud_options(enforce_target_cloud(opts, mapping, dropped), dropped))
+        extra["models"]["cloud_options"] = cmodel
     except (NoModelAvailable, InvalidCloudOptions) as exc:
         extra["partial"] = f"cloud options unavailable: {str(exc)[:300]}"
         if retryable(exc):

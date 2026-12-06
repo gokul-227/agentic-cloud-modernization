@@ -353,7 +353,11 @@ async def test_rate_limited_narrative_retries_and_resumes(client, make_user, mon
     rv = await poll()
     retry = rv["coverage"]["ai"]["narrative_retry"]
     assert retry["pending"] is False and retry["succeeded"] is True and retry["attempts"] == 2
-    assert rv["profile"]["architecture_narrative"]["strategies"] == {"db": "replatform"}
+    nar = rv["profile"]["architecture_narrative"]
+    assert nar["strategies"]["db"] == "replatform"
+    # Table components the AI left out are added from the (unanimous) target table.
+    assert nar["added_from_table"] == len(nar["strategies"]) - 1
+    assert rv["coverage"]["ai"]["models"]["narrative"]
 
     # Restart: a pending narrative retry is resumed from the persisted graph with the remaining attempts.
     review_id, org_id = uuid.UUID(rv["id"]), uuid.UUID(u.org)

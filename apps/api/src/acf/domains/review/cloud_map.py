@@ -654,7 +654,7 @@ def target_architectures(
                 "kind": n["kind"],
                 "current": None if basis == "requirements" else (current_service_name(n) or n.get("tech")),
                 "service": component_service(n, cloud, k8s),
-                "strategy": "new" if basis == "requirements" else DEFAULT_STRATEGY.get(str(n["kind"]), "replatform"),
+                "strategy": "build" if basis == "requirements" else DEFAULT_STRATEGY.get(str(n["kind"]), "replatform"),
                 "evidence": [ev["path"] for ev in (n.get("evidence") or [])][:4],
             }
             if existing_on(n, cloud):

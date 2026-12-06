@@ -55,7 +55,7 @@ export function groupFindings<F extends Pick<Finding, "rule_id">>(findings: F[])
 }
 
 export type StepState = "done" | "pending" | "failed" | "unavailable";
-export type AiStep = { key: "summary" | "cloud" | "plan"; label: string; state: StepState; retry?: CloudRetry; detail?: string };
+export type AiStep = { key: "summary" | "cloud" | "plan"; label: string; state: StepState; retry?: CloudRetry; detail?: string; model?: string };
 type AiCoverage = NonNullable<Review["coverage"]["ai"]>;
 
 function fromRetry(retry: CloudRetry | undefined, used: boolean): StepState {
@@ -86,6 +86,10 @@ export function aiSteps(ai: AiCoverage | undefined): AiStep[] {
       detail: !ai.narrative_retry && waits && ai.cloud_retry!.pending ? "runs again with the summary retry" : undefined,
     },
   ];
+  const models = ai.models ?? {};
+  steps[0].model = models.summary;
+  steps[1].model = models.cloud_options;
+  steps[2].model = models.narrative;
   if (!used && ai.reason) for (const s of steps) if (s.state === "unavailable") s.detail = ai.reason;
   return steps;
 }

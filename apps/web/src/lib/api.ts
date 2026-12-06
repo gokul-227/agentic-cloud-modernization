@@ -161,6 +161,8 @@ export type Review = {
     ai?: {
       used: boolean;
       model?: string;
+      /** Model used per AI stage, so provider fallbacks are visible. */
+      models?: { summary?: string; cloud_options?: string; narrative?: string };
       reason?: string;
       partial?: boolean;
       partial_reason?: string;

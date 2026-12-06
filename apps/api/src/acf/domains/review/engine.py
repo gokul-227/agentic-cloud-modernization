@@ -36,7 +36,7 @@ from acf.domains.review.analyzers import (
 from acf.domains.review.analyzers.base import RawFinding, Snapshot, dedup, load_zip
 from acf.domains.review.gateway import NoModelAvailable, providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
-from acf.domains.review.postprocess import DEP_ROLLUP, needs_verification, postprocess
+from acf.domains.review.postprocess import DEP_ROLLUP, enforce_target_cloud, needs_verification, postprocess
 from acf.domains.workspace.models import Project
 
 log = logging.getLogger(__name__)
@@ -305,7 +305,12 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
             ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud, mapping)
             found += ai_findings
             analysed |= ai_areas(snap is not None, ai_findings, bool(reqs))
-            coverage["ai"] = {"used": True, "model": model, "dropped_ai": extra.pop("dropped_ai", None) or {}}
+            coverage["ai"] = {
+                "used": True,
+                "model": model,
+                "models": extra.pop("models", None) or {"summary": model},
+                "dropped_ai": extra.pop("dropped_ai", None) or {},
+            }
             cloud_retry = extra.pop("cloud_retry", None)
             if extra.get("partial"):
                 coverage["ai"] = {**coverage["ai"], "partial": True, "partial_reason": extra.pop("partial")}
@@ -324,6 +329,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
         if graph_now is not None and coverage["ai"].get("used"):
             narrative, nstate = await _narrative_once(settings, profile, cloud)
             profile["architecture_narrative"] = narrative
+            _record_model(coverage["ai"], "narrative", narrative.get("model"))
             if nstate is not None:
                 narrative_retry = True
                 coverage["ai"]["narrative_retry"] = nstate
@@ -408,6 +414,12 @@ async def _narrative_once(settings: Settings, profile: dict, cloud: str | None) 
         return {"origin": "ai", "unavailable": str(exc)[:300]}, state
 
 
+def _record_model(ai_cov: dict, stage: str, model: object) -> None:
+    """Per-stage model (coverage.ai.models: summary, cloud_options, narrative) so fallbacks are visible."""
+    if model:
+        ai_cov["models"] = {**dict(ai_cov.get("models") or {}), stage: str(model)}
+
+
 def _spawn(coro: Awaitable[None]) -> None:
     task = asyncio.get_running_loop().create_task(coro)  # type: ignore[arg-type]
     _tasks.add(task)
@@ -444,7 +456,11 @@ async def _update_cloud_retry(
     def apply(profile: dict, ai_cov: dict) -> None:
         ai_cov["partial"] = False
         ai_cov.pop("partial_reason", None)
-        profile["ai"] = {**dict(profile.get("ai") or {}), **(opts or {})}
+        new = dict(opts or {})
+        _record_model(ai_cov, "cloud_options", new.pop("model", None))
+        mapping = profile.get("cloud_mapping") if isinstance(profile.get("cloud_mapping"), dict) else {}
+        new = enforce_target_cloud(new, mapping.get("rows") if isinstance(mapping.get("rows"), list) else None)
+        profile["ai"] = {**dict(profile.get("ai") or {}), **new}
 
     await _update_retry(org_id, review_id, "cloud_retry", retry, apply if opts is not None else None)
 
@@ -452,8 +468,9 @@ async def _update_cloud_retry(
 async def _update_narrative_retry(
     org_id: uuid.UUID, review_id: uuid.UUID, retry: dict[str, object], narrative: dict | None = None
 ) -> None:
-    def apply(profile: dict, _: dict) -> None:
+    def apply(profile: dict, ai_cov: dict) -> None:
         profile["architecture_narrative"] = narrative
+        _record_model(ai_cov, "narrative", (narrative or {}).get("model"))
 
     await _update_retry(org_id, review_id, "narrative_retry", retry, apply if narrative is not None else None)
 
@@ -503,8 +520,8 @@ async def retry_cloud_options(
     settings = get_settings()
 
     async def call() -> dict:
-        opts, _ = await ai.cloud_options(settings, digest, preferred)
-        return opts
+        opts, model = await ai.cloud_options(settings, digest, preferred)
+        return {**opts, "model": model}
 
     await _retry_loop(
         org_id,
@@ -594,6 +611,7 @@ async def _apply_ai_review(
     cloud_retry = extra.pop("cloud_retry", None)
     partial = extra.pop("partial", None)
     dropped = extra.pop("dropped_ai", None)
+    models = extra.pop("models", None) or {"summary": model}
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org_id, user=None, principal="system:review")
         rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
@@ -662,6 +680,7 @@ async def _apply_ai_review(
         scores, overall = score(all_findings, analysed)
         ai_cov = dict(coverage.get("ai") or {})
         ai_cov.update(used=True, model=model)
+        ai_cov["models"] = {**dict(ai_cov.get("models") or {}), **models}
         if dropped:
             ai_cov["dropped_ai"] = dropped
         ai_cov.pop("reason", None)

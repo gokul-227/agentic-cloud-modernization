@@ -239,10 +239,11 @@ async def test_narrative_strategy_follows_target_table(monkeypatch):
     assert ai.table_strategies({"clouds": mixed}) == {}
 
 
-def test_alignment_keeps_retain_and_retire_judgements():
+def test_alignment_table_wins_for_every_strategy():
     nar = {"phases": [{"name": "p", "components": [{"id": "a", "strategy": "retain", "why": "Already on target."}]}]}
     out = ai._align(nar, {"a": "replatform"})
-    assert out["strategies"] == {"a": "retain"} and "aligned_with_table" not in out
+    assert out["strategies"] == {"a": "replatform"} and out["aligned_with_table"] == 1
+    assert out["phases"][0]["components"][0]["why"] == ai.STRATEGY_LINE["replatform"]
 
 
 def _row(sev, rule, evidence=None):
