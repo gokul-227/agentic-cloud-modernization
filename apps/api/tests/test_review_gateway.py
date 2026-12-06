@@ -244,7 +244,7 @@ async def test_failed_summary_call_is_retried_in_background(client, make_user, m
     assert cov["review_retry"]["succeeded"] is True and cov["review_retry"]["attempts"] == 1
     assert rv["summary"] == "A shop for things." and cov["used"] is True
     assert cov["cloud_retry"]["pending"] is False
-    assert rv["profile"]["ai"]["recommended_cloud"] == "gcp"
+    assert rv["profile"]["ai"]["recommended_cloud"] is None  # requirements without cloud signals: no single pick
     # A requirements document is real feature analysis (features scored); with no substantive AI finding on
     # architecture, that area stays "not analysed" (null, not 100).
     assert "requirements" not in rv["coverage"]["not_analysed"] and "features" not in rv["coverage"]["not_analysed"]

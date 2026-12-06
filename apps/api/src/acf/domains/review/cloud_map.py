@@ -659,6 +659,12 @@ def target_architectures(
             }
             if existing_on(n, cloud):
                 row["existing"] = True
+            if n.get("default_profile") and basis != "requirements":
+                row["strategy"] = "retain"
+                row["note"] = (
+                    "Default profile: embedded database for local runs and tests; keep it there and run "
+                    "production on a managed database through a profile."
+                )
             if n.get("rendering"):
                 row["note"] = f"{'Server-rendered' if n['rendering'] == 'ssr' else 'Static export'}: " + "; ".join(
                     str(r) for r in n.get("rendering_reasons") or []
@@ -798,9 +804,18 @@ def requirements_targets(requirements: list[tuple[str, str]]) -> dict[str, objec
     return target_architectures(graph, {}, None, basis="requirements")
 
 
+def _profile_note(n: dict) -> str:
+    if n.get("default_profile"):
+        return " | default profile: embedded database for local runs and tests; retain, do not retire"
+    if n.get("profile"):
+        state = "active" if n.get("profile_active") else "alternative"
+        return f" | {state} datastore for the '{n['profile']}' profile"
+    return ""
+
+
 def graph_digest(graph: dict, limit: int = 2500) -> str:
     """Compact text form of the graph for the AI narrative call (no code, no env values)."""
-    lines = [f"{n['id']} | {n['kind']} | {n.get('tech')}" for n in graph.get("nodes") or []]
+    lines = [f"{n['id']} | {n['kind']} | {n.get('tech')}{_profile_note(n)}" for n in graph.get("nodes") or []]
     lines += [f"{e['source']} -> {e['target']} ({e['kind']})" for e in graph.get("edges") or []]
     lines += [f"auth: {a['approach']}" for a in graph.get("auth") or []]
     return "\n".join(lines)[:limit]

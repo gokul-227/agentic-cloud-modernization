@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from acf.domains.review.analyzers import dependencies
 from acf.domains.review.analyzers.base import Snapshot
 from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, sqlserver_evidence
 
@@ -19,6 +20,17 @@ from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, sqlserver_evidence
 INVESTED = 4
 # Another cloud must beat an invested cloud by this much before it is recommended instead.
 STRONG_MARGIN = 6
+# Confidence is "low" when the leader is ahead by less than this, or has no investment / preference / stack /
+# requirements / skills signal (workload shape alone never decides). Low confidence: the customer's preferred
+# cloud is recommended if given; otherwise no single cloud is picked (recommended = None, undecided = True)
+# and all three are presented equally. Default tie-break when team familiarity is unknown: none ("leading" is
+# only the deterministic sort order, never shown as a pick).
+LOW_MARGIN = 2
+DECISIVE = {"investment", "preference", "stack", "requirements", "skills"}
+NO_PREFERENCE = (
+    "No strong preference: any of the three clouds fits this workload. Pick based on your team's skills and "
+    "existing commercial agreements."
+)
 
 MANIFESTS = (
     "package.json",
@@ -172,7 +184,11 @@ def _manifest_text(snap: Snapshot | None) -> list[tuple[str, str]]:
     for f in snap.text_files():
         low = f.path.lower()
         name = low.rsplit("/", 1)[-1]
-        if name in MANIFESTS or low.endswith((".csproj", ".fsproj", ".vbproj", "packages.config")):
+        if (
+            name in MANIFESTS
+            or dependencies.is_requirements(f.path)
+            or low.endswith((".csproj", ".fsproj", ".vbproj", "packages.config", "directory.packages.props"))
+        ):
             out.append((f.path, (f.text or "")[:200_000]))
     return out
 
@@ -256,7 +272,42 @@ def _investment(profile: dict, graph: dict, snap: Snapshot | None) -> list[dict[
                         f"CI deploys to {CLOUD_LABEL[c]}: {', '.join(sorted(hits)[:3])}",
                     )
                 )
-    return sigs
+    return _sdk_only(sigs)
+
+
+def _sdk_only(sigs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """SDK / source-only evidence (no IaC, deployment config or CI) is one signal per cloud. When several
+    clouds have only such evidence (e.g. optional S3 and Cloud Storage backends) it shows portability, not an
+    existing deployment: weight 2 in the "sdk" category, which does not count as investment."""
+    weak_ids = ("invest.sdk_", "invest.detected_")
+    strong = {s["cloud"] for s in sigs if not s["id"].startswith(weak_ids)}
+    weak: dict[str, list[dict[str, Any]]] = {}
+    for s in sigs:
+        if s["id"].startswith(weak_ids) and s["cloud"] not in strong:
+            weak.setdefault(s["cloud"], []).append(s)
+    # Clouds with concrete evidence keep their SDK signal; "detected" would double count it.
+    out = [s for s in sigs if s["cloud"] in strong and not s["id"].startswith("invest.detected_")]
+    several = len(weak) > 1
+    for c in CLOUDS:
+        items = weak.get(c)
+        if not items:
+            continue
+        detail = next((s["detail"] for s in items if s["id"].startswith("invest.sdk_")), items[0]["detail"])
+        if several:
+            others = ", ".join(CLOUD_LABEL[o] for o in CLOUDS if o in weak and o != c)
+            out.append(
+                _sig(
+                    f"invest.sdk_{c}",
+                    c,
+                    "sdk",
+                    2,
+                    f"{detail}; SDKs for {others} too and no {CLOUD_LABEL[c]} deployment configuration, so these "
+                    "look like optional adapters rather than an existing deployment",
+                )
+            )
+        else:
+            out.append(_sig(f"invest.sdk_{c}", c, "investment", INVESTED, detail))
+    return out
 
 
 def _stack(profile: dict, graph: dict, snap: Snapshot | None) -> list[dict[str, Any]]:
@@ -308,36 +359,37 @@ def _stack(profile: dict, graph: dict, snap: Snapshot | None) -> list[dict[str, 
     kinds = {str(n.get("kind")) for n in nodes}
     origins = {str(n.get("origin")) for n in nodes}
     if profile.get("has_kubernetes") or origins & {"kubernetes", "helm"}:
-        sigs.append(
-            _sig(
-                "workload.kubernetes",
-                "gcp",
-                "workload",
-                1,
-                "Kubernetes workloads; GKE Autopilot bills per pod and tracks upstream Kubernetes closely",
-            )
-        )
+        shape = "kubernetes"
     elif "function" in kinds and not kinds & {"service", "worker"}:
-        sigs.append(
-            _sig(
-                "workload.functions",
-                "aws",
-                "workload",
-                1,
-                "Function-based workload; AWS Lambda has the widest event-source integrations",
-            )
-        )
+        shape = "functions"
     elif kinds & {"service", "frontend"} or profile.get("has_docker"):
-        sigs.append(
-            _sig(
-                "workload.scale_to_zero",
-                "gcp",
-                "workload",
-                1,
-                "Stateless HTTP containers; Cloud Run scales to zero and bills per request",
-            )
-        )
+        shape = "containers"
+    else:
+        shape = ""
+    # Workload shape alone fits all three clouds: one equal-weight signal per cloud, so it never decides.
+    for cloud, detail in WORKLOAD.get(shape, {}).items():
+        sigs.append(_sig(f"workload.{shape}_{cloud}", cloud, "workload", 1, detail))
     return sigs
+
+
+# Symmetric workload-shape signals: each cloud has a strong managed option for the same shape.
+WORKLOAD: dict[str, dict[str, str]] = {
+    "kubernetes": {
+        "aws": "Kubernetes workloads; Amazon EKS has the largest add-on ecosystem, Karpenter and Fargate profiles",
+        "azure": "Kubernetes workloads; AKS Free tier has no control-plane fee and integrates with Entra ID",
+        "gcp": "Kubernetes workloads; GKE Autopilot bills per pod and tracks upstream Kubernetes closely",
+    },
+    "containers": {
+        "aws": "Stateless HTTP containers; App Runner or ECS on Fargate (Fargate Spot for interruptible tasks)",
+        "azure": "Stateless HTTP containers; Azure Container Apps scales to zero with a monthly free grant",
+        "gcp": "Stateless HTTP containers; Cloud Run scales to zero and bills per request",
+    },
+    "functions": {
+        "aws": "Function-based workload; AWS Lambda has the widest event-source integrations",
+        "azure": "Function-based workload; Azure Functions (Flex Consumption) scales to zero with bindings",
+        "gcp": "Function-based workload; Cloud Run functions scale to zero and share Cloud Run tooling",
+    },
+}
 
 
 def _requirements(requirements: list[tuple[str, str]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -445,11 +497,18 @@ def recommend(
         else:
             overridden_investment = True
     order = [top] + [c for c in order if c != top]
-    runner = order[1]
-    margin = score[top] - score[runner]
-    confidence = (
-        "strong" if margin >= 4 or (top in invested and invest[top] >= 6) else "moderate" if margin >= 2 else "weak"
-    )
+    # Confidence comes from the evidence only: the customer's preference may pick among close clouds, but it
+    # does not make the evidence stronger.
+    evidence = {c: score[c] - sum(s["weight"] for s in signals if s["cloud"] == c and s["category"] == "preference")
+                for c in CLOUDS}  # fmt: skip
+    margin = evidence[top] - max(evidence[c] for c in CLOUDS if c != top)
+    decisive = any(s["category"] in DECISIVE - {"preference"} for s in signals if s["cloud"] == top)
+    if (top in invested and invest[top] >= 6) or (margin >= 4 and decisive):
+        confidence = "strong"
+    elif margin >= LOW_MARGIN and decisive:
+        confidence = "moderate"
+    else:
+        confidence = "low"
     ranked = [
         {
             "cloud": c,
@@ -459,24 +518,47 @@ def recommend(
         }
         for c in order
     ]
-    top_sigs = ranked[0]["signals"][:3]
-    if top_sigs:
-        reason = f"{CLOUD_LABEL[top]} ranks first on the evidence: " + "; ".join(s["detail"] for s in top_sigs) + "."
+    undecided = False
+    recommended: str | None = top
+    if confidence == "low":
+        if preferred in CLOUDS:
+            recommended = str(preferred)
+            ranked = sorted(ranked, key=lambda r: r["cloud"] != recommended)
+            reason = (
+                "Low confidence: the evidence does not clearly favour one cloud, so the recommendation follows "
+                f"your preference for {CLOUD_LABEL[recommended]}. All three clouds fit this workload."
+            )
+        else:
+            recommended = None
+            undecided = True
+            reason = NO_PREFERENCE
+            details = [
+                s["detail"]
+                for r in ranked
+                if r["score"] > score[top] - LOW_MARGIN
+                for s in r["signals"]
+                if s["category"] != "workload"
+            ][:3]
+            if details:
+                reason += " Signals seen, none decisive: " + "; ".join(details) + "."
     else:
         reason = (
-            "No cloud-specific signal in the sources or requirements; the three clouds fit equally and the order "
-            "is a tie-break. Choose on team skills and existing commercial agreements."
+            f"{CLOUD_LABEL[top]} ranks first on the evidence ({confidence} confidence): "
+            + "; ".join(s["detail"] for s in ranked[0]["signals"][:3])
+            + "."
         )
-    if top in invested:
-        reason += f" The product already invests in {CLOUD_LABEL[top]}, so staying avoids a cross-cloud migration."
-    if overridden_investment:
-        reason += (
-            f" Existing investment in {', '.join(CLOUD_LABEL[c] for c in invested)} is outweighed by stronger signals "
-            f"for {CLOUD_LABEL[top]}."
-        )
+        if top in invested:
+            reason += f" The product already invests in {CLOUD_LABEL[top]}, so staying avoids a cross-cloud migration."
+        if overridden_investment:
+            reason += (
+                f" Existing investment in {', '.join(CLOUD_LABEL[c] for c in invested)} is outweighed by stronger "
+                f"signals for {CLOUD_LABEL[top]}."
+            )
     return {
         "source": "deterministic",
-        "recommended": top,
+        "recommended": recommended,
+        "undecided": undecided,
+        "leading": top,
         "confidence": confidence,
         "invested": invested,
         "ranked": ranked,
@@ -488,7 +570,8 @@ def recommend(
 def digest(reco: dict) -> str:
     """Compact text of the ranking for the AI prompt: signal ids the model must cite to change the pick."""
     lines = [
-        f"Deterministic recommendation: {reco.get('recommended')} (confidence {reco.get('confidence')}; "
+        f"Deterministic recommendation: {reco.get('recommended') or 'undecided (no single cloud)'} "
+        f"(confidence {reco.get('confidence')}; "
         f"already invested: {', '.join(reco.get('invested') or []) or 'none'})"
     ]
     for r in reco.get("ranked") or []:

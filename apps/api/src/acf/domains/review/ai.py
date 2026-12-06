@@ -98,9 +98,13 @@ amounts or percentages of savings; only claim what the provided material support
 preferred cloud, still fill all three options. A deterministic recommendation ranks the clouds from
 evidence signals with ids in [brackets]: recommended_cloud MUST equal its pick unless override_justification
 cites at least one signal id (e.g. [stack.dotnet]) of the cloud you pick and explains why it outweighs the
-ranking; if the customer is already invested in a cloud, keep it unless the evidence is strong. Relative cost
-levels are also computed deterministically from pricing models: use the given level per cloud and explain
-its drivers; do not invent different levels."""
+ranking; if the customer is already invested in a cloud, keep it unless the evidence is strong. When the
+deterministic recommendation is "undecided" (low confidence), set recommended_cloud to null and say in
+recommendation_reason that the evidence does not favour one cloud and any of the three fits, so the choice
+depends on team skills and commercial agreements; never present a single cloud as clearly best then. Relative
+cost levels are also computed deterministically from pricing models: use the given level per cloud and explain
+its drivers; do not invent different levels and never compare two clouds in a way that contradicts their
+levels (e.g. "higher than AWS" when AWS is higher)."""
 
 # requirements_refined depends on whether a requirements source exists: without one it lists product
 # capabilities inferred from the code only (never invented NFRs, compliance, budgets or regions).
@@ -187,7 +191,7 @@ def _strs(v: object, n: int) -> list[str]:
 
 def det_payload(reco: object) -> dict | None:
     """Compact deterministic data (pick, signal ids per cloud, cost levels) from profile.cloud_recommendation."""
-    if not isinstance(reco, dict) or reco.get("recommended") not in CLOUDS:
+    if not isinstance(reco, dict) or (reco.get("recommended") not in CLOUDS and not reco.get("undecided")):
         return None
     signals = {
         str(s.get("id")): str(s.get("cloud"))
@@ -198,7 +202,9 @@ def det_payload(reco: object) -> dict | None:
     }
     costs = reco.get("relative_cost") if isinstance(reco.get("relative_cost"), dict) else {}
     return {
-        "recommended": reco["recommended"],
+        "recommended": reco["recommended"] if reco.get("recommended") in CLOUDS else None,
+        "undecided": bool(reco.get("undecided")),
+        "leading": reco.get("leading") if reco.get("leading") in CLOUDS else None,
         "invested": [c for c in reco.get("invested") or [] if c in CLOUDS],
         "confidence": reco.get("confidence"),
         "reason": str(reco.get("reason") or "")[:600],
@@ -219,7 +225,8 @@ def parse_det(digest_text: str) -> dict | None:
         out = json.loads(digest_text[i + len(DET_MARK) :].strip().splitlines()[0])
     except (ValueError, IndexError):
         return None
-    return out if isinstance(out, dict) and out.get("recommended") in CLOUDS else None
+    ok = isinstance(out, dict) and (out.get("recommended") in CLOUDS or out.get("undecided") is True)
+    return out if ok else None
 
 
 def _apply_det(out: dict, data: dict, det: dict) -> dict:
@@ -228,7 +235,14 @@ def _apply_det(out: dict, data: dict, det: dict) -> dict:
     det_rec = det["recommended"]
     signals = det.get("signals") if isinstance(det.get("signals"), dict) else {}
     out["deterministic_recommendation"] = det_rec
-    if rec != det_rec:
+    out["confidence"] = det.get("confidence")
+    if det.get("undecided"):
+        # Low confidence and no preference: no single pick, and the reason must say so.
+        out["recommended_cloud"] = None
+        out["undecided"] = True
+        out["recommendation_reason"] = str(det.get("reason") or "")
+        out["recommendation_source"] = "deterministic"
+    elif rec != det_rec:
         why = _clean(data.get("override_justification"), 600)
         cited = [s for s in _SIG_ID.findall(why) if signals.get(s) == rec]
         invested = det.get("invested") or []
@@ -253,6 +267,8 @@ def _apply_det(out: dict, data: dict, det: dict) -> dict:
             continue
         ai_cost = opt.get("relative_cost") or {}
         ai_note = ai_cost.get("reasoning") if ai_cost.get("level") == cost["level"] else ""
+        if ai_note and not cost_note_consistent(c, str(ai_note), det):
+            ai_note = ""
         opt["relative_cost"] = {
             "level": cost["level"],
             "reasoning": _clean(cost.get("reasoning"), 900),
@@ -260,6 +276,46 @@ def _apply_det(out: dict, data: dict, det: dict) -> dict:
             **({"ai_note": ai_note} if ai_note else {}),
         }
     return out
+
+
+_RANK = {"lower": 0, "similar": 1, "higher": 2}
+_CLOUD_NAMES = (
+    ("aws", r"aws|amazon|eks|ecs|fargate|lambda"),
+    ("azure", r"azure|aks|microsoft"),
+    ("gcp", r"gcp|google(?: cloud)?|gke|cloud run"),
+)
+_CMP = re.compile(
+    r"\b(higher|lower|cheaper|costlier|more expensive|less expensive|comparable|similar|on par)\b"
+    r"[^.;]{0,60}?\b(?:than|to|with)\s+(?:those of\s+|that of\s+)?(?:the\s+)?([A-Za-z][\w ]{1,20})",
+    re.I,
+)
+_INVEST_CLAIM = re.compile(r"\b(existing|current|already)\b[^.;]{0,30}\b(investment|footprint|usage|on)\b", re.I)
+
+
+def cost_note_consistent(cloud: str, note: str, det: dict) -> bool:
+    """False when an AI cost note contradicts the deterministic levels: a comparison with another cloud
+    whose level orders the other way (e.g. "higher than AWS" while AWS is higher), or an existing-investment
+    claim for a cloud the customer is not on."""
+    costs = det.get("costs") or {}
+    mine = (costs.get(cloud) or {}).get("level")
+    if mine not in _RANK:
+        return True
+    for m in _CMP.finditer(note):
+        word, target = m.group(1).lower(), m.group(2).lower()
+        other = next((c for c, rx in _CLOUD_NAMES if c != cloud and re.match(rf"(?:{rx})\b", target)), None)
+        theirs = (costs.get(other) or {}).get("level") if other else None
+        if theirs not in _RANK:
+            continue
+        want = {"higher": 1, "costlier": 1, "more expensive": 1, "lower": -1, "cheaper": -1, "less expensive": -1}
+        diff = _RANK[mine] - _RANK[theirs]
+        sign = want.get(word, 0)
+        if (sign == 0 and diff != 0) or (sign != 0 and (diff == 0 or (diff > 0) != (sign > 0))):
+            return False
+    if _INVEST_CLAIM.search(note) and cloud not in (det.get("invested") or []):
+        named = [c for c, rx in _CLOUD_NAMES if re.search(rf"\b(?:{rx})\b", note, re.I)]
+        if cloud in named or not named:
+            return False
+    return True
 
 
 def validate_cloud_options(data: dict, preferred: str | None, det: dict | None = None) -> dict:
@@ -297,7 +353,7 @@ def validate_cloud_options(data: dict, preferred: str | None, det: dict | None =
     rec = str(data.get("recommended_cloud") or "").lower()
     if rec not in CLOUDS:
         if det is not None:
-            rec = det["recommended"]
+            rec = det["recommended"] or det.get("leading") or "aws"
         elif preferred in CLOUDS:
             rec = preferred
         else:
@@ -309,7 +365,7 @@ def validate_cloud_options(data: dict, preferred: str | None, det: dict | None =
     }
     if det is not None:
         out = _apply_det(out, data, det)
-    target = preferred if preferred in CLOUDS else out["recommended_cloud"]
+    target = preferred if preferred in CLOUDS else out["recommended_cloud"] or (det or {}).get("leading") or rec
     # Backward compatibility for older report views: the option for the target cloud.
     out["target_architecture"] = {
         k: v for k, v in options[target].items() if k in ("cloud", "overview", "components", "migration_steps")
