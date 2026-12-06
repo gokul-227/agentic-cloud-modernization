@@ -26,7 +26,7 @@ export default function Onboarding() {
       const slug = wsName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").padEnd(3, "0").slice(0, 63);
       await api<Workspace>("/api/v1/workspaces", { body: { name: wsName, slug }, idempotencyKey: keys.ws });
       qc.removeQueries({ queryKey: ["me"] }); // drop stale membership list before navigating
-      router.replace("/app/dashboard/");
+      router.replace("/app/get-started/");
     } catch (err) {
       setError(err);
     } finally {

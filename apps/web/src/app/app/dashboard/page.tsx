@@ -31,6 +31,17 @@ export default function Dashboard() {
   return (
     <>
       <PageHeader title={membership?.organization.name ?? "Dashboard"} description="Your organization at a glance." />
+      {projects.data && projects.data.items.length === 0 && (
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-lg border border-brand-500 bg-brand-50 p-5 dark:bg-brand-700/20">
+          <div>
+            <p className="font-semibold">Review your first product</p>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">Create a project, add requirements or code, and start a review in three steps.</p>
+          </div>
+          <Link href="/app/get-started/" className="rounded-md bg-brand-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-brand-700">
+            Get started
+          </Link>
+        </div>
+      )}
       <div className="grid gap-4 sm:grid-cols-3">
         <Stat label="Workspaces" value={count(ws.data)} href="/app/workspaces/" />
         <Stat label="Projects" value={count(projects.data)} href="/app/projects/" />
