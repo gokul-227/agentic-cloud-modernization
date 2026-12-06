@@ -133,7 +133,7 @@ async def test_review_partial_when_cloud_call_fails(monkeypatch):
     monkeypatch.setattr(ai, "complete_json", garbage)
     _, extra, _ = await ai.review(get_settings(), None, [("PRD", "x")], {}, [], "idea", "aws", [])
     assert extra["partial"].startswith("cloud options unavailable") and "target_architecture" not in extra
-    assert "cloud_retry" not in extra  # invalid output is not retried in the background
+    assert extra["cloud_retry"]["preferred"] == "aws"  # unusable output is retried in the background too
 
 
 async def test_rate_limited_cloud_options_retry_in_background(client, make_user, monkeypatch):

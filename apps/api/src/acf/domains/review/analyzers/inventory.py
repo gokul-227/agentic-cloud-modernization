@@ -65,7 +65,16 @@ CLOUD_MARKERS = {
         r"aws-cdk",
         r"serverless",
     ],
-    "azure": [r"azure-", r"@azure/", r"provider\s+\"azurerm\"", r"resource\s+\"azurerm_", r"Microsoft\.\w+/"],
+    # Specific SDK/provider markers only: a bare "azure-" also matched CI cleanup steps such as
+    # `apt-get remove 'azure-.*'` in GitHub workflows (false positive on terraform-aws-vpc).
+    "azure": [
+        r"(?<![\w.-])azure-(?:identity|storage|mgmt|core|cosmos|keyvault|servicebus|eventhub|functions|"
+        r"monitor|ai|search|data|appconfiguration|containerregistry)[\w-]*",
+        r"@azure/",
+        r"provider\s+\"azurerm\"",
+        r"resource\s+\"azurerm_",
+        r"\"type\"\s*:\s*\"Microsoft\.\w+/",
+    ],
     "gcp": [r"google-cloud-", r"@google-cloud/", r"provider\s+\"google\"", r"resource\s+\"google_", r"firebase"],
 }
 DATASTORES = {
@@ -107,8 +116,11 @@ def profile(snap: Snapshot) -> dict[str, object]:
             langs[lang] += n
             loc += n
     manifests = _manifests(snap)
-    all_text = manifests + "\n".join(
-        (f.text or "")[:20000] for f in snap.text_files() if f.path.endswith((".tf", ".yml", ".yaml", ".json"))
+    # Cloud evidence excludes CI runner housekeeping (.github/): runner images mention every cloud.
+    cloud_text = manifests + "\n".join(
+        (f.text or "")[:20000]
+        for f in snap.text_files()
+        if f.path.endswith((".tf", ".yml", ".yaml", ".json", ".bicep")) and "/.github/" not in f"/{f.path}"
     )
     frameworks = sorted(
         {
@@ -117,7 +129,7 @@ def profile(snap: Snapshot) -> dict[str, object]:
             if re.search(rf'(?:^|["\s/=]){re.escape(k)}["\s=<>~^@,]', manifests, re.M)
         }
     )
-    clouds = sorted(c for c, pats in CLOUD_MARKERS.items() if any(re.search(p, all_text) for p in pats))
+    clouds = sorted(c for c, pats in CLOUD_MARKERS.items() if any(re.search(p, cloud_text) for p in pats))
     paths = list(snap.files)
     return {
         "files": len(snap.files),

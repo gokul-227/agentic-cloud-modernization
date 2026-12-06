@@ -18,11 +18,13 @@ from acf.domains.review.models import AREAS, SEVERITIES
 # Groq's free tier allows roughly 8k tokens per minute for large models, so the review is split in
 # two calls with compact inputs: findings/summary first, then the three-cloud options.
 BUDGET = 12_000
-# A rate-limited cloud-options call is not waited on inline: the review finishes as partial and the
-# engine retries in the background after these delays (seconds), then gives up.
-CLOUD_RETRY_DELAYS: tuple[float, ...] = (120.0, 300.0, 600.0)
-# The architecture narrative (third call) uses the same backoff on a rate limit.
+# A rate-limited (or invalid-output) AI call is not waited on inline: the review finishes as partial
+# and the engine retries in the background after these delays (seconds), then gives up. Groq's token
+# window is one minute, so the first retry comes after a little more than that.
+CLOUD_RETRY_DELAYS: tuple[float, ...] = (75.0, 240.0, 600.0)
+# The architecture narrative (third call) and the summary/findings call use the same backoff.
 NARRATIVE_RETRY_DELAYS: tuple[float, ...] = CLOUD_RETRY_DELAYS
+REVIEW_RETRY_DELAYS: tuple[float, ...] = CLOUD_RETRY_DELAYS
 KEY_FILES = (
     "readme.md",
     "package.json",
@@ -54,7 +56,8 @@ Return ONLY a JSON object:
  "findings": [{"area": one of AREAS, "severity": "critical"|"high"|"medium"|"low"|"info", "title": str, "description": str,
    "recommendation": str, "effort": "S"|"M"|"L", "confidence": number 0-1, "evidence_paths": [str]}]}
 Rules: only claim what the provided material supports; cite file paths exactly as given; do not repeat
-the analyzer findings listed; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices."""
+the analyzer findings listed; the customer currently uses ONLY the clouds in the profile's clouds_detected
+(none if empty) — never claim they use, deploy to or depend on any other cloud; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices."""
 
 CLOUD_SYSTEM = """You are a principal cloud architect. Propose a target architecture for the product on ALL
 THREE clouds (AWS, Azure, Google Cloud), even if the customer uses none of them today.
@@ -66,7 +69,8 @@ OPTION = {"overview": str (2-3 sentences), "components": [{"name": str, "service
  "migration_steps": [str] (max 6), "strengths": [str] (max 4), "trade_offs": [str] (max 4),
  "relative_cost": {"level": "lower"|"similar"|"higher", "reasoning": str}}
 Rules: use the deterministic service mapping as the starting point and name concrete managed services;
-relative_cost compares this cloud with the other two for THIS workload; NEVER state prices, currency
+relative_cost compares this cloud with the other two for THIS workload; the customer currently uses only
+the clouds listed in clouds_detected (none if empty) — never claim otherwise; NEVER state prices, currency
 amounts or percentages of savings; only claim what the provided material supports. If the customer has a
 preferred cloud, still fill all three options; recommended_cloud is your honest pick."""
 
@@ -228,21 +232,68 @@ def validate_narrative(data: dict, graph: dict) -> dict:
     }
 
 
-async def architecture_narrative(settings: Settings, graph: dict) -> dict:
-    """Third, small AI call: migration phases, risks and rationale over the compact graph only."""
+async def architecture_narrative(settings: Settings, graph: dict, allowed: set[str] | None = None) -> dict:
+    """Third, small AI call: migration phases, risks and rationale over the compact graph only.
+    ``allowed`` (clouds with evidence, plus the preferred one) guards against invented current clouds."""
     text = graph_digest(graph)
     if not text:
         raise InvalidNarrative("empty architecture graph")
     data, model = await complete_json(settings, ARCH_SYSTEM, text, max_tokens=1200)
-    return {**validate_narrative(data, graph), "model": model}
+    out = validate_narrative(data, graph)
+    if allowed is not None:
+        out["rationale"] = guard_clouds(out["rationale"], allowed)
+        out["risks"] = [r for r in (guard_clouds(x, allowed) for x in out["risks"]) if r]
+    return {**out, "model": model}
 
 
 def rate_limited(exc: BaseException) -> bool:
-    return bool(re.search(r"429|rate", str(exc), re.I))
+    return bool(getattr(exc, "rate_limited", False)) or bool(re.search(r"429|rate.?limit", str(exc), re.I))
+
+
+def retryable(exc: BaseException) -> bool:
+    """Worth a background retry: rate limited, or the model's output was unusable (invalid JSON or
+    failed validation). A missing provider configuration or an empty graph is not."""
+    if isinstance(exc, (InvalidCloudOptions, InvalidNarrative)):
+        return "empty architecture graph" not in str(exc)
+    if isinstance(exc, NoModelAvailable):
+        return exc.retryable or rate_limited(exc) or "invalid json" in str(exc).lower()
+    return False
+
+
+# --- hallucination guard: the customer's current clouds are evidence-based (profile.clouds_detected) ---
+CLOUD_NAMES = {
+    "aws": re.compile(r"\b(?:AWS|Amazon Web Services|Amazon \w+)\b"),
+    "azure": re.compile(r"\b(?:Azure|Microsoft Azure)\b"),
+    "gcp": re.compile(r"\b(?:GCP|Google Cloud(?: Platform)?)\b"),
+}
+_CURRENT_USE = re.compile(
+    r"\b(?:uses?|using|used|deployed|deploys|hosted|hosts|runs?|running|relies|relying|depends|built on|"
+    r"currently|existing|already|leverag\w+|provisioned|provisions|on top of|integrat\w+ with)\b",
+    re.I,
+)
+
+
+def allowed_clouds(profile: dict, preferred: str | None = None) -> set[str]:
+    detected = profile.get("clouds_detected") if isinstance(profile, dict) else None
+    out = {c for c in (detected if isinstance(detected, list) else []) if c in CLOUDS}
+    return out | ({preferred} if preferred in CLOUDS else set())
+
+
+def guard_clouds(text: object, allowed: set[str]) -> str:
+    """Drop sentences that claim the customer currently uses a cloud with no evidence in the code."""
+    s = str(text or "")
+    banned = [CLOUD_NAMES[c] for c in CLOUDS if c not in allowed]
+    if not s or not banned:
+        return s
+    keep = [
+        p for p in re.split(r"(?<=[.!?])\s+", s) if not (_CURRENT_USE.search(p) and any(b.search(p) for b in banned))
+    ]
+    return " ".join(keep).strip()
 
 
 async def cloud_options(settings: Settings, digest_text: str, preferred: str | None) -> tuple[dict, str]:
-    """Second AI call. Never waits on a rate limit: the caller schedules a background retry."""
+    """Second AI call. Never waits long on a rate limit: the caller schedules a background retry.
+    All three clouds are discussed as targets here, so the current-cloud guard does not apply."""
     data, model = await complete_json(settings, CLOUD_SYSTEM, digest_text, max_tokens=3000)
     return validate_cloud_options(data, preferred), model
 
@@ -301,10 +352,14 @@ async def review(
         max_tokens=2500,
     )
     known = set(snap.files) if snap else set()
+    allowed = allowed_clouds(profile, cloud)
     out = []
     for f in data.get("findings") or []:
         if not isinstance(f, dict) or f.get("area") not in AREAS:
             continue
+        if guard_clouds(f.get("title"), allowed) != str(f.get("title") or ""):
+            continue  # the title itself claims a cloud the code shows no evidence of
+        f = {**f, "description": guard_clouds(f.get("description"), allowed)}
         paths = [p for p in f.get("evidence_paths") or [] if isinstance(p, str) and p in known]
         if snap and f.get("evidence_paths") and not paths and not requirements:
             continue  # cited files that do not exist: drop as unsupported
@@ -339,15 +394,28 @@ async def review(
                     0.6,
                 )
             )
-    extra: dict[str, object] = {k: data.get(k) for k in ("summary", "product_understanding", "requirements_refined")}
+    extra: dict[str, object] = {
+        "summary": guard_clouds(data.get("summary"), allowed) or None,
+        "product_understanding": guard_clouds(data.get("product_understanding"), allowed) or None,
+        "requirements_refined": [
+            r
+            for r in (
+                guard_clouds(x, allowed)
+                for x in (
+                    data.get("requirements_refined") if isinstance(data.get("requirements_refined"), list) else []
+                )
+            )
+            if r
+        ],
+    }
     preferred = cloud if cloud in CLOUDS else None
-    cdigest = cloud_digest(profile, mapping or [], requirements, data.get("summary"), prior + out, stage, cloud)
+    cdigest = cloud_digest(profile, mapping or [], requirements, extra.get("summary"), prior + out, stage, cloud)
     try:
         opts, _ = await cloud_options(settings, cdigest, preferred)
         extra.update(opts)
     except (NoModelAvailable, InvalidCloudOptions) as exc:
         extra["partial"] = f"cloud options unavailable: {str(exc)[:300]}"
-        if isinstance(exc, NoModelAvailable) and rate_limited(exc):
+        if retryable(exc):
             # In-memory only (the engine pops it): the digest is never persisted.
             extra["cloud_retry"] = {"digest": cdigest, "preferred": preferred, "error": str(exc)[:300]}
     return out, extra, model
