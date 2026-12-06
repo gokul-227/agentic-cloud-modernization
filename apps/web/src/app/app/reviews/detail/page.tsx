@@ -9,6 +9,7 @@ import { Architecture } from "@/components/review/Architecture";
 import { CloudOptions } from "@/components/review/CloudOptions";
 import { CoveragePanel } from "@/components/review/CoveragePanel";
 import { statusTone } from "@/components/review/ProductReview";
+import { ReportExport } from "@/components/review/ReportExport";
 import { TicketControl } from "@/components/review/TicketControl";
 import { Badge, Button, Card, Empty, ErrorNotice, Input, Loading, PageHeader, Select, fmtDate } from "@/components/ui";
 import {
@@ -339,6 +340,8 @@ function Report() {
               </ul>
             </Card>
           )}
+
+          <ReportExport reviewId={r.id} />
 
           <Card
             title={`Findings (${shown.length})`}
