@@ -14,7 +14,14 @@ from acf.domains.review.analyzers.base import RawFinding, Snapshot
 from acf.domains.review.cloud_map import CLOUD_LABEL, CLOUDS, graph_digest, mapping_digest
 from acf.domains.review.gateway import NoModelAvailable, complete_json
 from acf.domains.review.models import AREAS, SEVERITIES
-from acf.domains.review.postprocess import verify_ai_claims
+from acf.domains.review.postprocess import (
+    build_facts,
+    facts_digest,
+    new_drop_log,
+    scrub_text,
+    validate_against_facts,
+    verify_ai_claims,
+)
 
 # Groq's free tier allows roughly 8k tokens per minute for large models, so the review is split in
 # two calls with compact inputs: findings/summary first, then the three-cloud options.
@@ -59,7 +66,11 @@ Return ONLY a JSON object:
 Rules: only claim what the provided material supports; cite file paths exactly as given; do not repeat
 the analyzer findings listed; a finding about a specific code defect (injection, SSRF, XSS, hard-coded secret, ...)
 MUST cite the exact file path and 1-based line that shows it, otherwise it is discarded as unverified; the customer currently uses ONLY the clouds in the profile's clouds_detected
-(none if empty) — never claim they use, deploy to or depend on any other cloud; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices."""
+(none if empty) — never claim they use, deploy to or depend on any other cloud; the "Ground truth" line lists
+what the analyzers detected deterministically (IaC tools, containers, serverless, CI, tests, observability,
+datastores, auth): NEVER claim something listed as present is missing (e.g. no "No infrastructure as code" or
+"beyond CloudFormation" when IaC exists, no "No CI" when CI exists), and do not suggest containers for a
+serverless workload unless the material shows a need; prefer fewer, high-value findings (max 15); costs as relative guidance, never invented prices."""
 
 CLOUD_SYSTEM = """You are a principal cloud architect. Propose a target architecture for the product on ALL
 THREE clouds (AWS, Azure, Google Cloud), even if the customer uses none of them today.
@@ -310,6 +321,7 @@ def digest(
 ) -> str:
     parts = [
         f"Product stage: {stage}. Preferred cloud: {cloud or 'undecided'}.",
+        "Ground truth (deterministic, do not contradict): " + facts_digest(build_facts(profile, snap)),
         "Profile: " + json.dumps(profile, default=str)[:1500],
     ]
     for name, text in requirements:
@@ -395,6 +407,8 @@ async def review(
             )
         )
     verify_ai_claims(out, snap)
+    facts = build_facts(profile, snap)
+    dropped = new_drop_log()
     for s in (data.get("feature_suggestions") or [])[:10]:
         if isinstance(s, dict) and s.get("title"):
             out.append(
@@ -411,13 +425,15 @@ async def review(
                     0.6,
                 )
             )
+    out = validate_against_facts(out, facts, dropped)
     extra: dict[str, object] = {
-        "summary": guard_clouds(data.get("summary"), allowed) or None,
-        "product_understanding": guard_clouds(data.get("product_understanding"), allowed) or None,
+        "summary": scrub_text(guard_clouds(data.get("summary"), allowed), facts, dropped) or None,
+        "product_understanding": scrub_text(guard_clouds(data.get("product_understanding"), allowed), facts, dropped)
+        or None,
         "requirements_refined": [
             r
             for r in (
-                guard_clouds(x, allowed)
+                scrub_text(guard_clouds(x, allowed), facts, dropped)
                 for x in (
                     data.get("requirements_refined") if isinstance(data.get("requirements_refined"), list) else []
                 )
@@ -425,6 +441,8 @@ async def review(
             if r
         ],
     }
+    # In-memory only: the engine moves it to coverage.ai.dropped_ai.
+    extra["dropped_ai"] = dropped
     preferred = cloud if cloud in CLOUDS else None
     cdigest = cloud_digest(profile, mapping or [], requirements, extra.get("summary"), prior + out, stage, cloud)
     try:

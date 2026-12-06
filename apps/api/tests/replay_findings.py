@@ -7,7 +7,16 @@ import sys
 
 from acf.domains.review.analyzers.base import RawFinding, dedup
 from acf.domains.review.engine import score
-from acf.domains.review.postprocess import AI_CONTEXT, DEP_ROLLUP, needs_verification, postprocess
+from acf.domains.review.postprocess import (
+    AI_CONTEXT,
+    DEP_ROLLUP,
+    build_facts,
+    needs_verification,
+    new_drop_log,
+    postprocess,
+    scrub_text,
+    validate_against_facts,
+)
 
 
 def scored(findings: list[RawFinding]) -> int:
@@ -35,7 +44,20 @@ def replay(path: str, verbose: bool = False) -> dict[str, object]:
     ]  # fmt: skip
     analysed = {a for a, v in r["scores"].items() if v is not None}
     before = {"findings": len(raws), "scored": scored(raws), "overall": r["overall_score"]}
-    out, suggestions = postprocess(dedup(raws), None)
+    # Stored AI suggestions live in profile.suggestions: replay them as ai.feature findings too.
+    stored = [] if any(f.rule_id == "ai.feature" for f in raws) else r["profile"].get("suggestions") or []
+    for sg in stored:
+        prefix = "New feature: " if sg.get("kind") == "new" else "Enhance: "
+        raws.append(RawFinding("features", "info", prefix + sg["title"], sg.get("why") or "", "", "ai.feature", [],
+                               sg.get("effort"), "ai", 0.6))  # fmt: skip
+    facts = build_facts(r["profile"])
+    dropped = new_drop_log()
+    titles = {id(f): f.title for f in raws}
+    kept_raws = validate_against_facts(raws, facts, dropped)
+    kept_ids = {id(f) for f in kept_raws}
+    dropped_titles = [t for i, t in titles.items() if i not in kept_ids]
+    summary = scrub_text(r.get("summary"), facts, dropped)
+    out, suggestions = postprocess(dedup(kept_raws), None)
     scores, overall = score(out, analysed)
     after = {
         "findings": len(out),
@@ -43,8 +65,10 @@ def replay(path: str, verbose: bool = False) -> dict[str, object]:
         "suggestions": len(suggestions),
         "needs_verification": sum(1 for f in out if needs_verification(f)),
         "overall": overall,
+        "dropped_ai": dropped,
     }
     if verbose:
+        print(f"   facts {facts}\n   dropped {dropped_titles}\n   summary {summary}")
         print(f"== {d.get('repo')}\n   before {r['scores']}\n   after  {scores}")
         for f in out:
             ctx = [e["title"] for e in f.evidence if e.get("type") == AI_CONTEXT]

@@ -22,6 +22,7 @@ from acf.domains.review import engine, fetch
 from acf.domains.review.analyzers.base import ArchiveError, load_zip
 from acf.domains.review.gateway import providers
 from acf.domains.review.models import AREAS, Finding, ProductSource, Review
+from acf.domains.review.postprocess import DEP_ROLLUP, NEEDS_VERIFICATION
 from acf.domains.workspace.models import Project
 from acf.errors import NotFound, ProblemError
 from acf.rbac import P
@@ -416,13 +417,62 @@ async def start_review(project_id: uuid.UUID, body: ReviewIn, ctx: OrgDep) -> Re
     return ReviewOut.model_validate(rv)
 
 
-async def _counts(ctx: OrgDep, review_id: uuid.UUID) -> dict[str, int]:
+SEVERITY_KEYS = ("critical", "high", "medium", "low", "info")
+
+
+def _empty_counts() -> dict[str, int]:
+    return {
+        **dict.fromkeys(SEVERITY_KEYS, 0),
+        "scored": 0,
+        "suggestions": 0,
+        "needs_verification": 0,
+        "dependencies_rollup": 0,
+    }
+
+
+async def _counts_many(ctx: OrgDep, reviews: list[Review]) -> dict[uuid.UUID, dict[str, int]]:
+    """Per-review finding counts. Severity keys count only findings that stand on their own: per-package
+    dependency findings under a roll-up (``dependencies_rollup``) and AI claims awaiting verification
+    (``needs_verification``) are counted separately. ``scored`` = non-info findings that count in the score;
+    ``suggestions`` = AI feature suggestions (kept in the profile, not findings)."""
+    out = {r.id: _empty_counts() for r in reviews}
+    for r in reviews:
+        sugg = (r.profile or {}).get("suggestions")
+        out[r.id]["suggestions"] = len(sugg) if isinstance(sugg, list) else 0
+    if not out:
+        return out
+    child = Finding.rule_id.like("dep.%") & (Finding.rule_id != DEP_ROLLUP)
+    rollup = Finding.rule_id == DEP_ROLLUP
+    nv = Finding.evidence.contains([{"type": NEEDS_VERIFICATION}])
     rows = (
         await ctx.session.execute(
-            select(Finding.severity, func.count()).where(Finding.review_id == review_id).group_by(Finding.severity)
+            select(Finding.review_id, Finding.severity, child, rollup, nv, func.count())
+            .where(Finding.review_id.in_(list(out)))
+            .group_by(Finding.review_id, Finding.severity, child, rollup, nv)
         )
     ).all()
-    return {k: v for k, v in rows}
+    has_rollup = {rid for rid, _, _, is_rollup, _, n in rows if is_rollup and n}
+    for rid, sev, is_child, _, is_nv, n in rows:
+        c = out[rid]
+        if is_nv:
+            c["needs_verification"] += n
+        elif is_child and rid in has_rollup:
+            c["dependencies_rollup"] += n
+        else:
+            c[sev] = c.get(sev, 0) + n
+            if sev != "info":
+                c["scored"] += n
+    return out
+
+
+async def _with_counts(ctx: OrgDep, reviews: list[Review]) -> list[ReviewOut]:
+    counts = await _counts_many(ctx, reviews)
+    outs = []
+    for r in reviews:
+        o = ReviewOut.model_validate(r)
+        o.finding_counts = counts[r.id]
+        outs.append(o)
+    return outs
 
 
 @router.get("/projects/{project_id}/reviews", response_model=Page[ReviewOut])
@@ -432,14 +482,14 @@ async def list_reviews(project_id: uuid.UUID, ctx: OrgDep, cursor: str | None = 
     items, nxt = await paginate(
         ctx.session, select(Review).where(Review.project_id == p.id), Review, cursor=cursor, limit=limit
     )
-    return Page[ReviewOut](items=[ReviewOut.model_validate(r) for r in items], next_cursor=nxt)
+    return Page[ReviewOut](items=await _with_counts(ctx, list(items)), next_cursor=nxt)
 
 
 @router.get("/reviews", response_model=Page[ReviewOut])
 async def list_all_reviews(ctx: OrgDep, cursor: str | None = None, limit: int = Query(50, le=200)):
     ctx.require(P.PROJECT_READ)
     items, nxt = await paginate(ctx.session, select(Review), Review, cursor=cursor, limit=limit)
-    return Page[ReviewOut](items=[ReviewOut.model_validate(r) for r in items], next_cursor=nxt)
+    return Page[ReviewOut](items=await _with_counts(ctx, list(items)), next_cursor=nxt)
 
 
 @router.get("/reviews/{review_id}", response_model=ReviewOut)
@@ -449,9 +499,7 @@ async def get_review(review_id: uuid.UUID, ctx: OrgDep) -> ReviewOut:
         raise NotFound("Review")
     p = await _project(ctx, rv.project_id)
     await ctx.require_scoped(P.PROJECT_READ, workspace_id=p.workspace_id, project_id=p.id)
-    out = ReviewOut.model_validate(rv)
-    out.finding_counts = await _counts(ctx, rv.id)
-    return out
+    return (await _with_counts(ctx, [rv]))[0]
 
 
 class FindingOut(BaseModel):

@@ -444,3 +444,214 @@ def postprocess(findings: list[RawFinding], snap: Snapshot | None) -> tuple[list
     Run after ``base.dedup``. Returns (findings, suggestions)."""
     findings = verify_ai_claims(findings, snap)
     return split_suggestions(merge_cross_source(rollup_dependencies(findings)))
+
+
+# --- 5. Ground truth: AI statements must not contradict what the analyzers detected deterministically ---
+IAC_TOOLS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Terraform", re.compile(r"\.tf$|\.tf\.json$|(^|/)\.terraform\.lock\.hcl$")),
+    ("Bicep", re.compile(r"\.bicep$")),
+    ("CDK", re.compile(r"(^|/)cdk\.json$")),
+    ("Pulumi", re.compile(r"(^|/)Pulumi(\.[\w-]+)?\.ya?ml$")),
+    ("Serverless Framework", re.compile(r"(^|/)serverless\.ya?ml$")),
+    ("CloudFormation", re.compile(r"cloudformation|\.cfn\.(ya?ml|json)$", re.I)),
+)
+_SAM = re.compile(r"AWS::Serverless")
+_CFN = re.compile(r"AWSTemplateFormatVersion|\bType:\s*['\"]?AWS::\w+::\w+")
+FACT_FLAGS = ("iac", "containers", "kubernetes", "serverless", "ci", "tests", "observability")
+
+
+def _graph_nodes(profile: dict) -> list[dict]:
+    g = profile.get("current_architecture")
+    nodes = g.get("nodes") if isinstance(g, dict) else None
+    return [n for n in nodes or [] if isinstance(n, dict)]
+
+
+def build_facts(profile: dict, snap: Snapshot | None = None) -> dict[str, object]:
+    """Deterministic facts (from the analyzers' profile and, when available, the snapshot) that the AI is
+    given as ground truth and that its statements are validated against."""
+    profile = profile if isinstance(profile, dict) else {}
+    nodes = _graph_nodes(profile)
+    tools: set[str] = set()
+    if snap is not None:
+        for p in snap.files:
+            tools |= {name for name, pat in IAC_TOOLS if pat.search(p)}
+        for f in snap.text_files():
+            if f.path.endswith((".yaml", ".yml", ".json", ".template")) and f.text:
+                head = f.text[:20000]
+                if _SAM.search(head) and _CFN.search(head):
+                    tools |= {"SAM", "CloudFormation"}
+                elif _CFN.search(head):
+                    tools.add("CloudFormation")
+    langs = profile.get("languages") if isinstance(profile.get("languages"), dict) else {}
+    tf = profile.get("terraform")
+    if "Terraform" in langs or (isinstance(tf, dict) and tf.get("files")):
+        tools.add("Terraform")
+    if "Bicep" in langs:
+        tools.add("Bicep")
+    kinds = {str(n.get("kind") or "") for n in nodes}
+    datastores = set(profile.get("datastores") or []) | {
+        str(n["tech"]) for n in nodes if n.get("kind") in ("database", "cache", "search") and n.get("tech")
+    }
+    auth = {str(n["tech"]) for n in nodes if n.get("kind") in ("identity", "auth") and n.get("tech")}
+    has_iac = bool(profile.get("has_iac")) or bool(tools)
+    return {
+        "iac": has_iac,
+        "iac_tools": sorted(tools) or (["detected"] if has_iac else []),
+        "containers": bool(profile.get("has_docker")) or "compose" in kinds,
+        "kubernetes": bool(profile.get("has_kubernetes")) or "kubernetes" in kinds,
+        "serverless": "function" in kinds or bool(tools & {"Serverless Framework", "SAM"}),
+        "ci": bool(profile.get("has_ci")),
+        "tests": bool(profile.get("has_tests")),
+        "observability": bool(profile.get("has_observability")),
+        "clouds": [str(c) for c in profile.get("clouds_detected") or []],
+        "languages": [str(x) for x in list(langs)[:8]],
+        "datastores": sorted(datastores)[:12],
+        "auth": sorted(auth)[:6],
+    }
+
+
+def facts_digest(facts: dict[str, object]) -> str:
+    """Compact one-line rendering for the prompt."""
+    yes = [k for k in FACT_FLAGS if facts.get(k)]
+    no = [k for k in FACT_FLAGS if not facts.get(k)]
+    parts = [f"present: {', '.join(yes) or 'none'}", f"absent: {', '.join(no) or 'none'}"]
+    for k in ("iac_tools", "clouds", "languages", "datastores", "auth"):
+        v = facts.get(k)
+        if isinstance(v, list) and v:
+            parts.append(f"{k}: {', '.join(str(x) for x in v)}")
+    return "; ".join(parts)
+
+
+# Claim of absence: a negation followed (within three words, not crossing a preposition or clause) by the
+# topic term, or the term followed by "is missing / not defined / ...".
+_NEG_WORDS = r"no|not|never|lacks?|lacking|lack of|missing|without|absent|absence of|none|doesn't have|does not have"
+_STOP = r"in|by|during|via|within|through|into|on|inside|for|from|per|but|while|although"
+_GAP = rf"(?:(?!(?:{_STOP})\b)[\w./+-]+[\s,]+){{0,3}}"
+_POST_NEG = (
+    r"(?:\s+[\w-]+){0,3}\s+(?:is\s+|are\s+)?"
+    r"(?:missing|absent|lacking|not (?:present|defined|configured|used|set up|in place))"
+)
+FACT_TOPICS: dict[str, tuple[str, str]] = {
+    # fact key -> (topic term regex, reason when contradicted)
+    "iac": (r"infrastructure[ -]as[ -]code|\biac\b|defined as code|infrastructure (?:code|templates?)", "iac_present"),
+    "ci": (
+        r"(?:\bci\b|ci/cd|continuous integration|(?:build|ci|deployment) pipelines?|\bpipelines?\b)"
+        r"(?!\s+(?:steps?|jobs?|checks?|gates?|stages?|scans?|scanning|fails?|workflows? (?:for|that)))",
+        "ci_present",
+    ),
+    "tests": (r"(?:automated |unit |integration )?tests?\b|test (?:suite|coverage)|testing", "tests_present"),
+    "observability": (r"observability|monitoring|metrics|tracing|telemetry", "observability_present"),
+    "containers": (r"docker|kubernetes|\bk8s\b|containers?\b|containeri[sz]ation", "containers_present"),
+    "serverless": (r"serverless|lambda|cloud functions?|azure functions?", "serverless_present"),
+}
+_TOPIC_NEG = {
+    k: re.compile(rf"\b(?:{_NEG_WORDS})\b[\s,]+{_GAP}(?:{t})|(?:{t}){_POST_NEG}", re.I)
+    for k, (t, _) in FACT_TOPICS.items()
+}
+_TOOL_NAMES = r"cloudformation|\bsam\b|\bcdk\b|terraform|bicep|pulumi|serverless framework|arm templates?"
+_BEYOND_IAC = re.compile(
+    rf"\b(?:beyond|other than|apart from|besides|only)\b.{{0,20}}(?:{_TOOL_NAMES})|higher.level iac", re.I
+)
+_NO_DATASTORE = re.compile(
+    r"\b(?:no|without|lacks?)\s+(?:a\s+)?(?:persistent\s+)?(?:database|data ?store|persistence)\b"
+    r"(?!\s+(?:backup|replica|replication|migration|index|encryption|connection|pool|config|access|credential|schema"
+    r"|tuning|monitoring|redundancy|failover|snapshot))",
+    re.I,
+)
+_NO_AUTH = re.compile(
+    r"\b(?:no|without|lacks?|missing)\s+(?:an?\s+)?(?:authentication|auth\b|identity provider|login)", re.I
+)
+# Suggestions to introduce something that already exists.
+_ADD = r"^(?:new feature:\s*|enhance:\s*)?(?:add|introduce|implement|adopt|set ?up|create|establish|integrate)\b"
+_ADD_TOPIC = {
+    "iac": re.compile(
+        rf"{_ADD}.{{0,40}}(?:infrastructure[ -]as[ -]code|\biac\b"
+        rf"|(?:{_TOOL_NAMES})\s+(?:modules?|templates?|stacks?|config\w*|code|for infrastructure)\b)",
+        re.I,
+    ),
+    "ci": re.compile(rf"{_ADD}.{{0,25}}(?:\bci\b|ci/cd|continuous integration|(?:ci|build) pipeline)", re.I),
+    "tests": re.compile(
+        rf"{_ADD}(?!.*(?:load|perf|e2e|end.to.end|contract|security|terraform)).{{0,25}}(?:automated |unit )?tests?\b",
+        re.I,
+    ),
+    "observability": re.compile(rf"{_ADD}.{{0,20}}(?:observability|monitoring)\b", re.I),
+}
+_CONTAINERISE = re.compile(r"containeri[sz]|\bdocker(?:ize|ise|file)?\b|kubernetes|\bk8s\b", re.I)
+
+
+def contradiction(text: str, facts: dict[str, object], suggestion: bool = False) -> tuple[str, str] | None:
+    """(reason, action) when ``text`` contradicts the facts, else None. action is 'drop', or 'suggest' for a
+    "no containers" claim on a non-serverless workload without containers (relevant: kept as a suggestion)."""
+    t = _DASH.sub("-", text or "")
+    if facts.get("iac") and (_TOPIC_NEG["iac"].search(t) or _BEYOND_IAC.search(t)):
+        return "iac_present", "drop"
+    for key in ("ci", "tests", "observability", "serverless"):
+        if facts.get(key) and _TOPIC_NEG[key].search(t):
+            return FACT_TOPICS[key][1], "drop"
+    containers = facts.get("containers") or facts.get("kubernetes")
+    claims_none = bool(_TOPIC_NEG["containers"].search(t))
+    if claims_none and containers:
+        return "containers_present", "drop"
+    if not containers and (claims_none or (suggestion and _CONTAINERISE.search(t))):
+        if facts.get("serverless"):
+            return "containers_irrelevant_serverless", "drop"
+        if claims_none:
+            return "containers_suggestion", "suggest"
+    if facts.get("datastores") and _NO_DATASTORE.search(t):
+        return "datastore_present", "drop"
+    if facts.get("auth") and _NO_AUTH.search(t):
+        return "auth_present", "drop"
+    if suggestion:
+        for key, pat in _ADD_TOPIC.items():
+            if facts.get(key) and pat.search(t):
+                return FACT_TOPICS[key][1], "drop"
+    return None
+
+
+def new_drop_log() -> dict[str, object]:
+    """Counts of AI output removed for contradicting the facts (stored in coverage.ai.dropped_ai)."""
+    return {"findings": 0, "suggestions": 0, "downgraded": 0, "sentences": 0, "reasons": {}}
+
+
+def _count(log: dict | None, kind: str, reason: str) -> None:
+    if log is None:
+        return
+    log[kind] = int(log.get(kind, 0)) + 1
+    reasons = log.setdefault("reasons", {})
+    reasons[reason] = int(reasons.get(reason, 0)) + 1
+
+
+def scrub_text(text: object, facts: dict[str, object], log: dict | None = None) -> str:
+    """Drop the sentences of ``text`` that contradict the facts (counted in ``log``)."""
+    keep = []
+    for p in re.split(r"(?<=[.!?])\s+", str(text or "")):
+        hit = contradiction(p, facts) if p else None
+        if hit and hit[1] == "drop":
+            _count(log, "sentences", hit[0])
+        elif p:
+            keep.append(p)
+    return " ".join(keep).strip()
+
+
+def validate_against_facts(
+    findings: list[RawFinding], facts: dict[str, object], log: dict | None = None
+) -> list[RawFinding]:
+    """Drop AI findings/suggestions whose title contradicts the facts, turn relevant container gaps into a
+    suggestion, and remove contradicting sentences from descriptions. Analyzer findings pass unchanged."""
+    out: list[RawFinding] = []
+    for f in findings:
+        if f.origin != "ai":
+            out.append(f)
+            continue
+        is_sugg = f.rule_id == "ai.feature"
+        hit = contradiction(f.title, facts, suggestion=is_sugg)
+        if hit and hit[1] == "drop":
+            _count(log, "suggestions" if is_sugg else "findings", hit[0])
+            continue
+        if hit and not is_sugg:
+            _count(log, "downgraded", hit[0])
+            f.area, f.severity, f.rule_id = "features", "info", "ai.feature"
+            f.title = "Enhance: " + f.title
+        f.description = scrub_text(f.description, facts, log)
+        out.append(f)
+    return out

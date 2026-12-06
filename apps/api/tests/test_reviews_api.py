@@ -109,3 +109,71 @@ async def test_read_only_cannot_add_sources(client, make_user):
         headers=viewer.h(org=owner.org),
     )
     assert r.status_code == 403
+
+
+async def test_finding_counts_exclude_rollup_children_and_unverified(client, make_user):
+    import uuid
+
+    from acf.api.deps import _bind
+    from acf.db import sessionmaker
+    from acf.domains.review.models import Finding, Review
+
+    u = await make_user("counts")
+    pid = await setup_project(u)
+    org = uuid.UUID(u.org)
+    nv = [{"type": "needs_verification", "claimed_severity": "high"}]
+    rows = [
+        ("critical", "flow.sql-injection", []),
+        ("high", "dep.rollup", [{"type": "rollup"}]),
+        ("high", "dep.npm.lodash", []),
+        ("critical", "dep.npm.ejs", []),
+        ("info", "ai.security", nv),
+        ("medium", "inv.no-tests", []),
+        ("info", "arch.note", []),
+    ]
+    async with sessionmaker()() as s, s.begin():
+        await _bind(s, org=org, user=None, principal="system:test")
+        rv = Review(
+            organization_id=org,
+            project_id=uuid.UUID(pid),
+            status="completed",
+            product_stage="early",
+            source_ids=[],
+            profile={"suggestions": [{"title": "A"}, {"title": "B"}]},
+        )
+        s.add(rv)
+        await s.flush()
+        for sev, rule, ev in rows:
+            s.add(
+                Finding(
+                    organization_id=org,
+                    review_id=rv.id,
+                    area="security",
+                    severity=sev,
+                    title=rule,
+                    description="",
+                    recommendation="",
+                    rule_id=rule,
+                    origin="analyzer",
+                    confidence=1.0,
+                    evidence=ev,
+                )
+            )
+        rid = str(rv.id)
+    expected = {
+        "critical": 1,
+        "high": 1,
+        "medium": 1,
+        "low": 0,
+        "info": 1,
+        "scored": 3,
+        "suggestions": 2,
+        "needs_verification": 1,
+        "dependencies_rollup": 2,
+    }
+    one = (await client.get(f"/api/v1/reviews/{rid}", headers=u.h())).json()
+    assert one["finding_counts"] == expected
+    listed = (await client.get(f"/api/v1/projects/{pid}/reviews", headers=u.h())).json()["items"]
+    assert [r["finding_counts"] for r in listed if r["id"] == rid] == [expected]
+    everything = (await client.get("/api/v1/reviews", headers=u.h())).json()["items"]
+    assert [r["finding_counts"] for r in everything if r["id"] == rid] == [expected]
