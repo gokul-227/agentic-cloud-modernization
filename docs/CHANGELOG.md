@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-06 — Docs
+- Phase 2B report (`docs/phase-reports/PHASE-2B.md`), user guide (`docs/USER-GUIDE.md`), decisions D-12 to D-20, README refresh.
+
 ## 2026-12-06 — Customer architecture: current state → target per cloud
 - New static analyzer `analyzers/architecture.py` (no code execution): extracts the customer's current architecture graph from Compose, Kubernetes, Dockerfiles, Procfile, Serverless/SAM, workspace layout, dependency manifests and env var names (names only, never values): components, ports, data stores, caches, queues, SaaS APIs, auth approach, jobs/cron, declared vs inferred edges, evidence paths. Stored in `profile.current_architecture`.
 - `cloud_map.target_architectures`: deterministic component → managed-service mapping for AWS, Azure and Google Cloud with default strategy, plus Mermaid diagrams (current + each cloud) generated in code. Stored in `profile.target_architectures`.
