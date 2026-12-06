@@ -177,7 +177,18 @@ export type Review = {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
-  finding_counts: Record<string, number>;
+  finding_counts: FindingCounts;
+};
+/** Severity counts exclude dependency roll-up children and unverified AI claims, which are counted apart. */
+export type FindingCounts = Partial<Record<"critical" | "high" | "medium" | "low" | "info", number>> & {
+  /** Non-info findings that count in the score. */
+  scored?: number;
+  /** AI feature suggestions (not findings). */
+  suggestions?: number;
+  /** AI claims awaiting verification (info, not scored). */
+  needs_verification?: number;
+  /** Per-package dependency findings grouped under the roll-up finding. */
+  dependencies_rollup?: number;
 };
 export type Evidence = {
   type: string;

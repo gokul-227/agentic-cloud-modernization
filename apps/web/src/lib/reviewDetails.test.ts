@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aiSteps, anyRetryPending, countdown, excludedRows, findingMeta, groupFindings } from "./reviewDetails";
+import { aiSteps, anyRetryPending, countdown, countsSummary, excludedRows, findingMeta, groupFindings } from "./reviewDetails";
 
 describe("findingMeta", () => {
   it("collects CWE/OWASP from flow evidence", () => {
@@ -122,5 +122,26 @@ describe("findingMeta AI context and verification", () => {
     expect(m.evidenceCount).toBe(1);
     expect(m.aiContext).toEqual([{ title: "Private key committed in source", text: "ctx", verified: false }]);
     expect(m.needsVerification).toEqual({ claimedSeverity: "high", reason: "no line" });
+  });
+});
+
+describe("countsSummary", () => {
+  it("lists non-zero severities and the separately counted items", () => {
+    const c = countsSummary({
+      critical: 1, high: 0, medium: 2, low: 0, info: 1,
+      scored: 3, suggestions: 1, needs_verification: 2, dependencies_rollup: 5,
+    });
+    expect(c.severities).toEqual([
+      { severity: "critical", count: 1 },
+      { severity: "medium", count: 2 },
+      { severity: "info", count: 1 },
+    ]);
+    expect(c.scored).toBe(3);
+    expect(c.extras).toEqual(["5 packages in the dependency roll-up", "2 needs verification", "1 suggestion"]);
+  });
+
+  it("handles legacy severity-only counts and missing counts", () => {
+    expect(countsSummary({ high: 2, info: 4 }).scored).toBe(2);
+    expect(countsSummary(undefined)).toEqual({ severities: [], scored: 0, extras: [] });
   });
 });

@@ -1,5 +1,5 @@
 /** Pure helpers for the review report: finding metadata and coverage / AI step status. */
-import type { CloudRetry, Evidence, Finding, Review } from "@/lib/api";
+import type { CloudRetry, Evidence, Finding, FindingCounts, Review } from "@/lib/api";
 
 const uniq = (xs: (string | undefined)[]) => [...new Set(xs.filter((x): x is string => !!x))];
 
@@ -124,4 +124,26 @@ export function excludedRows(ex: { by_reason?: Record<string, number> } | undefi
       count,
       label: EXCLUDE_REASON_LABEL[reason] ?? reason.replace(/[_-]/g, " ").replace(/^./, (c) => c.toUpperCase()),
     }));
+}
+
+export const SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"] as const;
+export type Severity = (typeof SEVERITY_ORDER)[number];
+export const SEV_TONE = { critical: "red", high: "red", medium: "amber", low: "slate", info: "brand" } as const;
+
+/** Non-zero severity counts (roll-up children and unverified claims already excluded by the API) and a
+ * short note for the separately counted items. */
+export function countsSummary(c: FindingCounts | undefined | null): {
+  severities: { severity: Severity; count: number }[];
+  scored: number;
+  extras: string[];
+} {
+  const counts = c ?? {};
+  const severities = SEVERITY_ORDER.map((severity) => ({ severity, count: counts[severity] ?? 0 })).filter((x) => x.count > 0);
+  const scored = counts.scored ?? severities.filter((x) => x.severity !== "info").reduce((n, x) => n + x.count, 0);
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const extras: string[] = [];
+  if (counts.dependencies_rollup) extras.push(`${plural(counts.dependencies_rollup, "package", "packages")} in the dependency roll-up`);
+  if (counts.needs_verification) extras.push(`${counts.needs_verification} needs verification`);
+  if (counts.suggestions) extras.push(plural(counts.suggestions, "suggestion", "suggestions"));
+  return { severities, scored, extras };
 }

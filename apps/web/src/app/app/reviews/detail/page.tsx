@@ -30,9 +30,8 @@ import { architectureView } from "@/lib/architecture";
 import { cloudView } from "@/lib/cloudOptions";
 import { costView } from "@/lib/costView";
 import { pullRequestOf, visibleAreas } from "@/lib/github";
-import { anyRetryPending, findingMeta, groupFindings } from "@/lib/reviewDetails";
+import { anyRetryPending, findingMeta, groupFindings, SEV_TONE, countsSummary } from "@/lib/reviewDetails";
 
-const SEV_TONE = { critical: "red", high: "red", medium: "amber", low: "slate", info: "brand" } as const;
 
 function scoreColor(v: number) {
   return v >= 80 ? "text-emerald-600" : v >= 50 ? "text-amber-600" : "text-red-600";
@@ -268,10 +267,13 @@ function Report() {
                 Average of the areas analysed. Each area starts at 100 and loses points per finding by severity.
               </p>
               <div className="mt-3 flex flex-wrap gap-1">
-                {(["critical", "high", "medium", "low", "info"] as const).map((s) =>
-                  r.finding_counts[s] ? <Badge key={s} tone={SEV_TONE[s]}>{r.finding_counts[s]} {s}</Badge> : null,
-                )}
+                {countsSummary(r.finding_counts).severities.map(({ severity, count }) => (
+                  <Badge key={severity} tone={SEV_TONE[severity]}>{count} {severity}</Badge>
+                ))}
               </div>
+              {countsSummary(r.finding_counts).extras.length > 0 && (
+                <p className="mt-2 text-xs text-slate-500">Not in the counts above: {countsSummary(r.finding_counts).extras.join(", ")}.</p>
+              )}
             </Card>
             <Card title="Summary" className="lg:col-span-2">
               {r.summary ? <p className="text-sm leading-6">{r.summary}</p> : <p className="text-sm text-slate-500">No AI summary for this review.</p>}

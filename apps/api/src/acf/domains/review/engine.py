@@ -244,7 +244,7 @@ async def _run(settings: Settings, org_id: uuid.UUID, review_id: uuid.UUID) -> b
             ai_findings, extra, model = await ai.review(settings, snap, reqs, profile, found, stage, cloud, mapping)
             found += ai_findings
             analysed |= ai_areas(snap is not None)
-            coverage["ai"] = {"used": True, "model": model}
+            coverage["ai"] = {"used": True, "model": model, "dropped_ai": extra.pop("dropped_ai", None) or {}}
             cloud_retry = extra.pop("cloud_retry", None)
             if extra.get("partial"):
                 coverage["ai"] = {**coverage["ai"], "partial": True, "partial_reason": extra.pop("partial")}
@@ -531,6 +531,7 @@ async def _apply_ai_review(
     extra = dict(extra)
     cloud_retry = extra.pop("cloud_retry", None)
     partial = extra.pop("partial", None)
+    dropped = extra.pop("dropped_ai", None)
     async with sessionmaker()() as s, s.begin():
         await _bind(s, org=org_id, user=None, principal="system:review")
         rv = (await s.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
@@ -597,6 +598,8 @@ async def _apply_ai_review(
         scores, overall = score(all_findings, analysed)
         ai_cov = dict(coverage.get("ai") or {})
         ai_cov.update(used=True, model=model)
+        if dropped:
+            ai_cov["dropped_ai"] = dropped
         ai_cov.pop("reason", None)
         ai_cov["review_retry"] = {**dict(ai_cov.get("review_retry") or {}), "pending": False, "succeeded": True}
         ai_cov["review_retry"].pop("next_attempt_at", None)
