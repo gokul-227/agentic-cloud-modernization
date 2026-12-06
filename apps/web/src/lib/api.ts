@@ -162,7 +162,9 @@ export type Review = {
       partial_reason?: string;
       cloud_retry?: CloudRetry;
       narrative_retry?: CloudRetry;
+      review_retry?: CloudRetry;
     };
+    excluded?: { excluded_files: number; by_reason: Record<string, number>; skipped_at_load?: number };
     dependencies?: { checked: boolean; pinned_dependencies?: number; vulnerable_packages?: number; error?: string; reason?: string };
     not_analysed?: Area[];
     files_analysed?: number;
@@ -173,7 +175,18 @@ export type Review = {
   finished_at: string | null;
   finding_counts: Record<string, number>;
 };
-export type Evidence = { type: string; path?: string; line?: number; snippet?: string; source?: string; id?: string; url?: string };
+export type Evidence = {
+  type: string;
+  path?: string;
+  line?: number;
+  snippet?: string;
+  source?: string;
+  id?: string;
+  url?: string;
+  /** flow.* findings: CWE id and OWASP Top 10 category. */
+  cwe?: string;
+  owasp?: string;
+};
 export type Finding = {
   id: string;
   review_id: string;
@@ -260,7 +273,17 @@ export function ticketRequest(provider: Tracker, integrationId: string, target: 
 }
 
 /** Background retry of rate-limited cloud options (coverage.ai.cloud_retry). */
-export type CloudRetry = { pending: boolean; attempts: number; max_attempts?: number; last_error?: string; succeeded?: boolean };
+export type CloudRetry = {
+  pending: boolean;
+  attempts: number;
+  max_attempts?: number;
+  last_error?: string;
+  succeeded?: boolean;
+  /** ISO time of the next scheduled attempt. */
+  next_attempt_at?: string;
+  /** Set on cloud_retry when it re-runs as part of review_retry. */
+  waiting_for?: string;
+};
 
 export function cloudOptionsPending(r: { status: string; coverage?: { ai?: { cloud_retry?: CloudRetry } } } | undefined): boolean {
   return !!r && r.status === "completed" && !!r.coverage?.ai?.cloud_retry?.pending;

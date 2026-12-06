@@ -1,13 +1,57 @@
 "use client";
 
 import clsx from "clsx";
-import { useState } from "react";
+import {
+  Box, Brain, Clock, Cog, Database, Globe, HardDrive, Inbox, KeyRound, MemoryStick, Monitor, Network, Search, Server,
+  Shuffle, SlidersHorizontal, Zap, type LucideIcon,
+} from "lucide-react";
+import { useMemo, useState } from "react";
 import { MermaidDiagram } from "@/components/review/MermaidDiagram";
 import { Badge, Card } from "@/components/ui";
-import { STRATEGY_LABEL, truncationNotice, type ArchitectureView } from "@/lib/architecture";
+import {
+  STRATEGY_LABEL, existingResource, kindStyle, styleMermaid, truncationNotice, type ArchEvidence, type ArchitectureView,
+} from "@/lib/architecture";
 import { CLOUD_KEYS, CLOUD_NAME, type CloudKey } from "@/lib/cloudOptions";
 
 type Tab = "current" | CloudKey;
+
+const KIND_ICON: Record<string, LucideIcon> = {
+  service: Server, frontend: Monitor, worker: Cog, function: Zap, cron: Clock, database: Database, cache: MemoryStick,
+  storage: HardDrive, search: Search, queue: Inbox, ai: Brain, identity: KeyRound, config: SlidersHorizontal,
+  network: Network, external: Globe, ingress: Shuffle,
+};
+
+function KindBadge({ kind }: { kind: string }) {
+  const s = kindStyle(kind);
+  const Icon = KIND_ICON[kind] ?? Box;
+  return (
+    <span className={clsx("inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium", s.badge)}>
+      <Icon className="size-3" aria-hidden />
+      {s.label}
+    </span>
+  );
+}
+
+const paths = (ev: ArchEvidence[]) => ev.map((e) => (e.env ? `${e.path} (${e.env})` : e.path)).join(", ");
+
+function SideList({ title, hint, items }: { title: string; hint: string; items: { name: string; meta?: string; evidence: ArchEvidence[] }[] }) {
+  if (!items.length) return null;
+  return (
+    <section aria-label={title}>
+      <h4 className="mb-1 text-sm font-semibold">{title} <span className="font-normal text-slate-500">({items.length})</span></h4>
+      <p className="mb-2 text-xs text-slate-500">{hint}</p>
+      <ul className="space-y-1 text-xs">
+        {items.map((it, i) => (
+          <li key={`${it.name}-${i}`}>
+            <span className="font-medium">{it.name}</span>
+            {it.meta && <span className="text-slate-600 dark:text-slate-400"> · {it.meta}</span>}
+            {!!it.evidence.length && <span className="ml-1 font-mono text-[11px] text-slate-500">{paths(it.evidence)}</span>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 export function Architecture({ view, narrativePending = false }: { view: ArchitectureView; narrativePending?: boolean }) {
   const [tab, setTab] = useState<Tab>("current");
@@ -15,6 +59,9 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
   const names = new Map(view.nodes.map((n) => [n.id, n.name]));
   const tabs: Tab[] = ["current", ...CLOUD_KEYS.filter((k) => view.targets[k])];
   const notice = truncationNotice(view);
+  const currentChart = useMemo(() => styleMermaid(view.currentMermaid, view.nodes, view.edges), [view]);
+  const targetChart = useMemo(() => (target ? styleMermaid(target.mermaid, view.nodes, view.edges) : ""), [target, view]);
+  const protocols = view.edges.filter((e) => e.protocol);
   return (
     <Card title="Architecture">
       {notice && (
@@ -38,7 +85,7 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
 
       {tab === "current" ? (
         <div className="space-y-4">
-          {view.currentMermaid && <MermaidDiagram chart={view.currentMermaid} label="Current architecture diagram" />}
+          {currentChart && <MermaidDiagram chart={currentChart} label="Current architecture diagram" />}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="text-slate-500">
@@ -56,11 +103,17 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
                       {n.name}
                       {!!n.ports?.length && <span className="ml-1 text-slate-500">:{n.ports.join(", :")}</span>}
                     </td>
-                    <td className="py-1 pr-3">{n.kind}</td>
-                    <td className="py-1 pr-3">{n.tech}</td>
-                    <td className="py-1 pr-3 font-mono text-[11px] text-slate-500">
-                      {n.evidence.map((e) => (e.env ? `${e.path} (${e.env})` : e.path)).join(", ")}
+                    <td className="py-1 pr-3"><KindBadge kind={n.kind} /></td>
+                    <td className="py-1 pr-3">
+                      {n.tech}
+                      {(n.language || n.protocol) && (
+                        <span className="ml-1 inline-flex flex-wrap gap-1 align-middle">
+                          {n.language && <Badge tone="slate"><span className="sr-only">Language: </span>{n.language}</Badge>}
+                          {n.protocol && <Badge tone="brand"><span className="sr-only">Protocol: </span>{n.protocol}</Badge>}
+                        </span>
+                      )}
                     </td>
+                    <td className="py-1 pr-3 font-mono text-[11px] text-slate-500">{paths(n.evidence)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -72,10 +125,35 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
               {view.auth.map((a) => a.approach).join("; ")}
             </p>
           )}
+          {!!protocols.length && (
+            <p className="text-sm">
+              <span className="font-semibold">Protocols: </span>
+              {protocols.map((e) => `${names.get(e.source) ?? e.source} → ${names.get(e.target) ?? e.target} (${e.protocol})`).join("; ")}
+            </p>
+          )}
+          <div className="grid gap-4 md:grid-cols-2">
+            <SideList
+              title="Jobs"
+              hint="One-off and scheduled jobs found in the configuration."
+              items={view.jobs.map((j) => ({ name: j.name, meta: j.kind, evidence: j.evidence }))}
+            />
+            <SideList
+              title="Tooling & tests (not migrated)"
+              hint="Load generators and test harnesses; listed for completeness, not part of the target architecture."
+              items={view.tooling.map((t) => ({ name: t.name, meta: t.reason, evidence: t.evidence }))}
+            />
+          </div>
         </div>
       ) : target ? (
         <div className="space-y-4">
-          <MermaidDiagram chart={target.mermaid} label={`Target architecture on ${CLOUD_NAME[tab as CloudKey]}`} />
+          {target.platform && (
+            <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm dark:border-slate-800 dark:bg-slate-900">
+              <span className="font-semibold">Compute platform: </span>
+              {target.platform}
+              {view.platformReason && <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{view.platformReason}</p>}
+            </div>
+          )}
+          <MermaidDiagram chart={targetChart} label={`Target architecture on ${CLOUD_NAME[tab as CloudKey]}`} />
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="text-slate-500">
@@ -91,11 +169,18 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
                 </tr>
               </thead>
               <tbody>
-                {target.rows.map((r) => (
-                  <tr key={r.component} className="border-t border-slate-100 align-top dark:border-slate-800">
-                    <td className="py-1 pr-3 font-medium">{r.name}</td>
+                {target.rows.map((r) => {
+                  const svc = existingResource(r.service);
+                  return (
+                  <tr key={r.component} className={clsx("border-t border-slate-100 align-top dark:border-slate-800", svc.existing && "bg-emerald-50/50 dark:bg-emerald-950/30")}>
+                    <td className="py-1 pr-3 font-medium">
+                      {r.name}
+                      <div className="mt-0.5"><KindBadge kind={r.kind} /></div>
+                    </td>
                     <td className="py-1 pr-3">{r.current}</td>
-                    <td className="py-1 pr-3">{r.service}</td>
+                    <td className="py-1 pr-3">
+                      {svc.existing && <Badge tone="green">Existing resource</Badge>} {svc.service}
+                    </td>
                     <td className="py-1 pr-3">{STRATEGY_LABEL[r.strategy] ?? r.strategy}</td>
                     <td className="py-1 pr-3">
                       {view.aiStrategies[r.component] ? (
@@ -106,7 +191,8 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
                     </td>
                     <td className="py-1 pr-3 font-mono text-[11px] text-slate-500">{r.evidence.join(", ")}</td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -115,6 +201,7 @@ export function Architecture({ view, narrativePending = false }: { view: Archite
       <p className="mt-2 text-xs text-slate-500">
         Components, diagrams and service mapping are extracted from the sources by rules, without running the code or AI. Dotted
         arrows are inferred from dependencies or environment variable names; solid arrows are declared in configuration.
+        Rows marked &quot;Existing resource&quot; are already declared on that cloud in your infrastructure code.
       </p>
 
       <div className="mt-6">

@@ -1,0 +1,89 @@
+import { describe, expect, it } from "vitest";
+import { aiSteps, anyRetryPending, countdown, excludedRows, findingMeta } from "./reviewDetails";
+
+describe("findingMeta", () => {
+  it("collects CWE/OWASP from flow evidence", () => {
+    const m = findingMeta({
+      rule_id: "flow.sql-injection",
+      evidence: [
+        { type: "code", path: "a.py", line: 3, cwe: "CWE-89", owasp: "A03:2021 Injection" },
+        { type: "code", path: "b.py", line: 9, cwe: "CWE-89", owasp: "A03:2021 Injection" },
+      ],
+    });
+    expect(m).toMatchObject({ isFlow: true, cwe: ["CWE-89"], owasp: ["A03:2021 Injection"], evidenceCount: 2, manifests: [], advisories: [] });
+  });
+
+  it("splits grouped dependency findings into manifests and advisories", () => {
+    const m = findingMeta({
+      rule_id: "dep.osv",
+      evidence: [
+        { type: "code", path: "requirements.txt", snippet: "x==1" },
+        { type: "code", path: "requirements.txt", snippet: "x==2" },
+        { type: "code", path: "poetry.lock", snippet: "x==1" },
+        { type: "advisory", id: "GHSA-1", url: "https://osv.dev/vulnerability/GHSA-1" },
+      ],
+    });
+    expect(m.manifests).toEqual(["requirements.txt", "poetry.lock"]);
+    expect(m.advisories).toEqual([{ id: "GHSA-1", url: "https://osv.dev/vulnerability/GHSA-1" }]);
+    expect(m.isFlow).toBe(false);
+  });
+});
+
+describe("aiSteps", () => {
+  it("is empty without AI coverage and done when AI ran cleanly", () => {
+    expect(aiSteps(undefined)).toEqual([]);
+    expect(aiSteps({ used: true, model: "m" }).map((s) => s.state)).toEqual(["done", "done", "done"]);
+  });
+
+  it("reports per-step retries", () => {
+    const s = aiSteps({
+      used: true,
+      cloud_retry: { pending: true, attempts: 0, max_attempts: 3, next_attempt_at: "2026-01-01T00:01:00Z" },
+      narrative_retry: { pending: false, attempts: 3, last_error: "rate limited" },
+    });
+    expect(s.map((x) => x.state)).toEqual(["done", "pending", "failed"]);
+  });
+
+  it("marks every step pending while the whole review retries", () => {
+    const st = { pending: true, attempts: 0, max_attempts: 4 };
+    const s = aiSteps({ used: false, reason: "rate limited", review_retry: st, cloud_retry: { ...st, waiting_for: "review_retry" } });
+    expect(s.map((x) => x.state)).toEqual(["pending", "pending", "pending"]);
+  });
+
+  it("explains steps that never ran", () => {
+    const s = aiSteps({ used: false, reason: "no model provider configured" });
+    expect(s.every((x) => x.state === "unavailable" && x.detail === "no model provider configured")).toBe(true);
+  });
+});
+
+describe("anyRetryPending", () => {
+  const r = (ai: object, status = "completed") => ({ status, coverage: { ai } }) as never;
+  it("is true only for completed reviews with a pending retry", () => {
+    expect(anyRetryPending(undefined)).toBe(false);
+    expect(anyRetryPending(r({ used: true }))).toBe(false);
+    expect(anyRetryPending(r({ used: false, review_retry: { pending: true, attempts: 0 } }))).toBe(true);
+    expect(anyRetryPending(r({ used: true, narrative_retry: { pending: true, attempts: 1 } }, "running"))).toBe(false);
+  });
+});
+
+describe("countdown", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  it("formats the time to the next attempt", () => {
+    expect(countdown(undefined, now)).toBeNull();
+    expect(countdown("garbage", now)).toBeNull();
+    expect(countdown("2026-01-01T00:00:45Z", now)).toBe("in 45s");
+    expect(countdown("2026-01-01T00:02:05Z", now)).toBe("in 2m 05s");
+    expect(countdown("2025-12-31T23:59:00Z", now)).toBe("any moment now");
+  });
+});
+
+describe("excludedRows", () => {
+  it("sorts reasons by count with labels and drops zeros", () => {
+    expect(excludedRows(undefined)).toEqual([]);
+    expect(excludedRows({ by_reason: { minified: 2, vendored: 10, lockfile: 0, weird_reason: 2 } })).toEqual([
+      { reason: "vendored", count: 10, label: "Vendored / third-party" },
+      { reason: "minified", count: 2, label: "Minified bundles" },
+      { reason: "weird_reason", count: 2, label: "Weird reason" },
+    ]);
+  });
+});

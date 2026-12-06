@@ -7,6 +7,7 @@ import Link from "next/link";
 import { Suspense, useMemo, useState } from "react";
 import { Architecture } from "@/components/review/Architecture";
 import { CloudOptions } from "@/components/review/CloudOptions";
+import { CoveragePanel } from "@/components/review/CoveragePanel";
 import { statusTone } from "@/components/review/ProductReview";
 import { TicketControl } from "@/components/review/TicketControl";
 import { Badge, Button, Card, Empty, ErrorNotice, Input, Loading, PageHeader, Select, fmtDate } from "@/components/ui";
@@ -26,6 +27,7 @@ import {
 import { architectureView } from "@/lib/architecture";
 import { cloudView } from "@/lib/cloudOptions";
 import { pullRequestOf, visibleAreas } from "@/lib/github";
+import { anyRetryPending, findingMeta } from "@/lib/reviewDetails";
 
 const SEV_TONE = { critical: "red", high: "red", medium: "amber", low: "slate", info: "brand" } as const;
 
@@ -37,6 +39,8 @@ function FindingCard({ f, trackers, tickets }: { f: Finding; trackers: Integrati
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
+  const meta = findingMeta(f);
+  const grouped = meta.manifests.length > 0 || meta.advisories.length > 0;
   const update = useMutation({
     mutationFn: (status: Finding["status"]) =>
       api<Finding>(`/api/v1/findings/${f.id}`, { method: "PATCH", body: { status, reason: reason || null } }),
@@ -48,6 +52,8 @@ function FindingCard({ f, trackers, tickets }: { f: Finding; trackers: Integrati
         <Badge tone={SEV_TONE[f.severity]}>{f.severity}</Badge>
         <span className="flex-1 font-medium">{f.title}</span>
         <span className="text-xs text-slate-500">{AREA_LABEL[f.area]}</span>
+        {meta.cwe.map((c) => <Badge key={c} tone="slate">{c}</Badge>)}
+        {meta.evidenceCount > 1 && <span className="text-xs text-slate-500" title="Evidence merged from duplicate findings and locations">{meta.evidenceCount} evidence</span>}
         {f.origin === "ai" && <Badge tone="brand">AI · {Math.round(f.confidence * 100)}%</Badge>}
         {f.status !== "open" && <Badge tone={f.status === "dismissed" ? "slate" : "green"}>{f.status}</Badge>}
         {tickets.length > 0 && <Badge tone="brand">{tickets.map((t) => t.external_key).join(", ")}</Badge>}
@@ -55,12 +61,48 @@ function FindingCard({ f, trackers, tickets }: { f: Finding; trackers: Integrati
       {open && (
         <div className="mt-3 space-y-3 text-sm">
           <p className="text-slate-700 dark:text-slate-300">{f.description}</p>
-          <p>
+          {(meta.cwe.length > 0 || meta.owasp.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1" aria-label="Classification">
+              {meta.cwe.map((c) => (
+                <a key={c} href={`https://cwe.mitre.org/data/definitions/${c.replace(/\D/g, "")}.html`} target="_blank" rel="noreferrer" className="hover:underline">
+                  <Badge tone="slate">{c}</Badge>
+                </a>
+              ))}
+              {meta.owasp.map((o) => <Badge key={o} tone="amber">OWASP {o}</Badge>)}
+            </div>
+          )}
+          {meta.isFlow && (
+            <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950">
+              <span className="font-semibold">How to fix: </span>
+              {f.recommendation}
+            </div>
+          )}
+          {grouped && (
+            <div className="space-y-1">
+              {meta.manifests.length > 0 && (
+                <details>
+                  <summary className="cursor-pointer text-sm font-medium">Pinned in {meta.manifests.length} manifest{meta.manifests.length === 1 ? "" : "s"}</summary>
+                  <ul className="mt-1 space-y-0.5 pl-4 font-mono text-xs">{meta.manifests.map((m) => <li key={m}>{m}</li>)}</ul>
+                </details>
+              )}
+              {meta.advisories.length > 0 && (
+                <details>
+                  <summary className="cursor-pointer text-sm font-medium">{meta.advisories.length} advisor{meta.advisories.length === 1 ? "y" : "ies"}</summary>
+                  <ul className="mt-1 flex flex-wrap gap-2 pl-4 font-mono text-xs">
+                    {meta.advisories.map((a) => (
+                      <li key={a.id}>{a.url ? <a className="text-brand-600 hover:underline" href={a.url} target="_blank" rel="noreferrer">{a.id}</a> : a.id}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+          )}
+          {!meta.isFlow && <p>
             <span className="font-semibold">Recommendation: </span>
             {f.recommendation}
             {f.effort && <span className="ml-2 text-xs text-slate-500">Effort {f.effort}</span>}
-          </p>
-          {f.evidence.some((e) => e.path || e.url || e.source) && (
+          </p>}
+          {!grouped && f.evidence.some((e) => e.path || e.url || e.source) && (
             <ul className="space-y-1 rounded bg-slate-50 p-2 font-mono text-xs dark:bg-slate-900">
               {f.evidence.map((e, i) =>
                 e.url ? (
@@ -100,7 +142,7 @@ function Report() {
     queryFn: () => api<Review>(`/api/v1/reviews/${id}`),
     enabled: !!id,
     refetchInterval: (q) =>
-      q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : cloudOptionsPending(q.state.data) || narrativePending(q.state.data) ? 30000 : false,
+      q.state.data && ["queued", "running"].includes(q.state.data.status) ? 2000 : anyRetryPending(q.state.data) ? 30000 : false,
   });
   const done = review.data?.status === "completed";
   const findings = useQuery({
@@ -222,6 +264,8 @@ function Report() {
               })}
             </div>
           </Card>
+
+          <CoveragePanel coverage={r.coverage} />
 
           {archView && <Architecture view={archView} narrativePending={narrativePending(review.data)} />}
 
